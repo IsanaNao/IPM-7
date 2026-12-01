@@ -39,11 +39,13 @@ HEADLINE = {
     "info": "Beobachten",
 }
 HEADLINE_KEV = "Sofort patchen – Schwachstelle wird aktiv ausgenutzt"
+HEADLINE_VENDOR = "Herstellerabhängigkeit prüfen"
 
 # Faelle, die ein Mensch pruefen muss. Code -> fester Text.
 MANUAL_CHECKS = {
     "version_unknown": "Installierte Version ist nicht sicher vergleichbar – Version am System prüfen.",
     "name_only": "Treffer nur über den Produktnamen – Zuordnung manuell bestätigen.",
+    "vendor_exposure": "Nur Herstellerbezug (Regulierung/Geopolitik) – Relevanz für das Unternehmen manuell prüfen.",
     "indirect": "Nur über eine Abhängigkeit betroffen – prüfen, ob die betroffene Funktion genutzt wird.",
     "report_unconfirmed": "Meldung ist laut Glaubwürdigkeitsprüfung nicht bestätigt – Quelle prüfen.",
     "report_contradictory": "Quellen widersprechen sich – Meldung manuell prüfen.",
@@ -54,19 +56,21 @@ MANUAL_CHECKS = {
 # ---------------------------------------------------------------- feste Teile
 
 def manual_checks(*, version_status: str, match_method: str, is_direct: bool, trust_label: str | None,
-                  cvss_score: float | None, kev_listed: bool | None) -> list[dict[str, str]]:
+                  cvss_score: float | None, kev_listed: bool | None, has_cve: bool = True) -> list[dict[str, str]]:
     codes = []
     if version_status == "unknown":
         codes.append("version_unknown")
-    if match_method in ("name_only", "vendor_exposure"):
+    if match_method == "name_only":
         codes.append("name_only")
+    elif match_method == "vendor_exposure":
+        codes.append("vendor_exposure")
     if not is_direct:
         codes.append("indirect")
     if trust_label == "UNCONFIRMED":
         codes.append("report_unconfirmed")
     elif trust_label == "CONTRADICTORY":
         codes.append("report_contradictory")
-    if cvss_score is None and not kev_listed:
+    if has_cve and cvss_score is None and not kev_listed:      # ohne CVE sagt das schon "name_only"/"vendor_exposure"
         codes.append("no_severity")
     return [{"code": c, "text": MANUAL_CHECKS[c]} for c in codes]
 
@@ -93,6 +97,9 @@ def build_facts(m: dict[str, Any], assessment: dict[str, Any], checks: list[dict
     path = list(m.get("path_names") or [])
     f = {
         "cve_id": m["cve_id"],
+        "match_method": m.get("match_method", "cpe_version"),
+        "vendors": details.get("vendors"),
+        "component_count": details.get("component_count"),
         "risk_level": assessment["risk_level"],
         "risk_level_de": LEVEL_DE[assessment["risk_level"]],
         "risk_score": round(float(assessment["score"])),
@@ -121,6 +128,8 @@ def build_facts(m: dict[str, Any], assessment: dict[str, Any], checks: list[dict
 
 
 def headline(f: dict[str, Any]) -> str:
+    if f.get("match_method") == "vendor_exposure":
+        return HEADLINE_VENDOR
     if f["kev_listed"] and f["risk_level"] in ("critical", "high"):
         return HEADLINE_KEV
     return HEADLINE[f["risk_level"]]
@@ -129,10 +138,15 @@ def headline(f: dict[str, Any]) -> str:
 def actions(f: dict[str, Any]) -> list[str]:
     out = []
     comp = f["component"]
+    if f.get("match_method") == "vendor_exposure":
+        vendors = ", ".join(f.get("vendors") or [comp])
+        return [f"Abhängigkeit von {vendors} prüfen ({f.get('component_count') or 1} Komponenten auf {f['asset_key']})",
+                "Alternativen und einen Ausstiegsplan bewerten"]
+    ref = f"zu {f['cve_id']}" if f["cve_id"] else "zur Meldung"
     if f["version_status"] == "unknown":
         out.append(f"Installierte Version von {comp} prüfen")
     if f["risk_level"] == "info":
-        out.append(f"Hinweise zu {f['cve_id']} beobachten")
+        out.append(f"Hinweise {ref} beobachten")
         return out
     if f["fixed_version"]:
         if f["contained_in"]:
@@ -141,7 +155,7 @@ def actions(f: dict[str, Any]) -> list[str]:
         else:
             out.append(f"{comp} auf Version {f['fixed_version']} oder neuer aktualisieren")
     else:
-        out.append(f"Herstellerhinweise zu {f['cve_id']} prüfen und bis zum Update einen Workaround umsetzen")
+        out.append(f"Herstellerhinweise {ref} prüfen und bis zum Update einen Workaround umsetzen")
     if f["internet_exposed"] and f["risk_level"] in ("critical", "high"):
         out.append("Erreichbarkeit aus dem Internet bis zum Update einschränken")
     if f["kev_listed"]:
@@ -165,7 +179,7 @@ def render(audience: str, f: dict[str, Any], analysis: str) -> str:
                  "Maßnahmen: " + "; ".join(f["actions"]),
                  f"Frist: {deadline}",
                  f"Betroffen: {affected} – {comp}",
-                 f"Schwachstelle: {f['cve_id']} ({', '.join(facts)})"]
+                 _basis(f, facts)]
     elif audience == "management":
         lines = [f["headline"],
                  f"Risiko: {f['risk_level_de']} ({f['risk_score']}/100) · Frist: {deadline}",
@@ -181,9 +195,22 @@ def render(audience: str, f: dict[str, Any], analysis: str) -> str:
     return "\n".join(lines)
 
 
+def _basis(f: dict[str, Any], facts: list[str]) -> str:
+    if f.get("match_method") == "vendor_exposure":
+        return "Grundlage: Herstellerbezug aus einer Meldung (Regulierung/Geopolitik), keine CVE"
+    if f["cve_id"] is None:
+        return "Grundlage: Meldung ohne CVE, Abgleich über den Produktnamen"
+    return f"Schwachstelle: {f['cve_id']} ({', '.join(facts)})"
+
+
 def template_analysis(audience: str, f: dict[str, Any]) -> str:
     """Mustertexte, wenn das LLM nicht genutzt wird oder die Pruefung nicht besteht."""
     exposed = "aus dem Internet erreichbar" if f["internet_exposed"] else "nur intern erreichbar"
+    if f.get("match_method") == "vendor_exposure":
+        if audience == "executive":
+            return f"Das Risiko ist {f['risk_level_de']}; es geht um die Abhängigkeit von einem Hersteller."
+        return (f"Eine Meldung betrifft den Hersteller dieser Komponenten. {f['asset_name']} ist {exposed}. "
+                f"Ob daraus Handlungsbedarf entsteht, muss ein Mensch bewerten.")
     kev = " Die Lücke wird laut CISA bereits aktiv ausgenutzt." if f["kev_listed"] else ""
     if audience == "it_security":
         version = ("liegt im betroffenen Versionsbereich" if f["version_status"] == "affected"

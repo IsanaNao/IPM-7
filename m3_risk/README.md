@@ -6,8 +6,8 @@ Welche Systeme sind betroffen, wie hoch ist das Risiko und bis wann muss gehande
 > **Stand:** Datenbankschema, Schnittstelle und Kernlogik sind umgesetzt:
 > Inventar-Import (CSV), Abgleich über CVE und NVD-CPE (Wege 1 und 3), Risiko-Score, Belege, `/run`.
 > Dazu: Inventarfunde ohne Meldung, SBOM-Import mit Abgleich über purl/OSV (Weg 2), Fehlalarme, Namenshinweise beim Import,
-> Handlungsempfehlungen je Zielgruppe (feste Bausteine + Einschätzung vom lokalen LLM, mit Prüfregeln und Mustertext).
-> **Folgt:** Abgleich ohne CVE (Wege 4 und 5).
+> Handlungsempfehlungen je Zielgruppe (feste Bausteine + Einschätzung vom lokalen LLM, mit Prüfregeln und Mustertext),
+> Abgleich ohne CVE-Daten über Produktname (Weg 4) und Hersteller (Weg 5).
 > Feedback zur Schnittstelle bitte direkt im PR, vor allem zu den Views für M4 (Abschnitt 5).
 
 ---
@@ -73,8 +73,8 @@ Konzept, nicht in den Prototyp.
 | 1 | CVE der Meldung -> `cve_affected` (NVD-CPE) -> Komponente mit gleichem Hersteller/Produkt -> Versionsvergleich | `cpe_version` | hoch |
 | 2 | CVE -> `cve_affected` (OSV-Paket) -> SBOM-Komponente über purl -> Versionsvergleich | `purl_version` | hoch |
 | 3 | Produkt passt, Version nicht auswertbar | `cpe_product_only` | mittel, `version_status = unknown` |
-| 4 | Keine CVE: Produktname aus M2-Entitäten | `name_only` | niedrig, manuell prüfen |
-| 5 | Regulierung/Geopolitik: Hersteller aus M2-Entitäten | `vendor_exposure` | niedrig bis mittel, manuell prüfen |
+| 4 | Keine CVE **oder CVE ohne NVD/OSV-Daten**: Produktname aus M2-Entitäten | `name_only` | 0,6 mit passendem Hersteller, sonst 0,4; manuell prüfen |
+| 5 | Regulierung/Geopolitik: Hersteller aus M2-Entitäten | `vendor_exposure` | 0,5; manuell prüfen |
 
 - Treffer über eine Abhängigkeit (z. B. Bibliothek in einem Docker-Image) haben `is_direct = false`
   und einen `dependency_path` vom Image bis zur betroffenen Komponente.
@@ -84,6 +84,17 @@ Konzept, nicht in den Prototyp.
   **Betriebssystempakete (deb, apk, rpm) werden gespeichert, aber nicht abgeglichen:** OSV führt sie unter dem Quellpaket
   (z. B. `openssl` statt `libssl3`) mit distributionseigenen Versionen, ein Abgleich wäre im Prototyp nicht verlässlich.
   Von Syft geratene CPEs werden nur gespeichert, nicht abgeglichen (zu viele Fehltreffer).
+- **Weg 4 (Produktname):** gilt für Meldungen ohne CVE (`VULNERABILITY`, `ATTACK`) und als Ersatzweg für CVEs, zu denen
+  `cve_affected` noch nichts enthält (bis M1 die NVD-Daten liefert; danach wird derselbe Treffer zu `cpe_version`).
+  Nur exakte Namen nach derselben Normalisierung wie beim Import; zu allgemeine Namen (`server`, `firewall`, ...) zählen nicht.
+  Nennt die Meldung einen Hersteller und die Komponente hat einen, müssen beide passen. Version immer `unknown`
+  (M2 füllt `version_text` bisher nicht). Höchste Stufe `high`. Bei `ATTACK` ohne CVE zählt der Angriff als Ausnutzung
+  (Wert = Trust-Score der Meldung).
+- **Weg 5 (Hersteller):** **ein Treffer je Asset**, auch wenn mehrere Komponenten des Herstellers betroffen sind
+  (wie eine Gruppe im Task-Manager). Die Komponenten stehen in `match_details.components` (`id`, `name`, `version`)
+  und `component_count`, damit die Oberfläche sie aufklappen kann. Eigene Wertung, höchstens `medium`, Maßnahme
+  `review_vendor_dependency`.
+- Ohne CVE ist `cve_id` leer und `match_key = raw:<raw_item_id>` (auch für Fehlalarme).
 
 ### Inventarfunde ohne Meldung
 Jeder `/run` gleicht zusätzlich das Inventar direkt gegen `cve_affected` (NVD und OSV) ab, auch wenn keine Meldung die CVE nennt.
@@ -239,6 +250,8 @@ Regeln in `app/risk_policy.yaml` (versioniert, Version steht in jeder Bewertung)
 
 Stufen: ab 80 `critical`, ab 60 `high`, ab 40 `medium`, ab 20 `low`, sonst `info`.
 Mindeststufe `high`, wenn die CVE in KEV steht, das System aus dem Internet erreichbar ist und die Version sicher betroffen ist.
+Höchste Stufe je Weg (`caps`): `name_only` -> `high`, `vendor_exposure` -> `medium`; steht in `factor_breakdown.cap_applied`.
+Herstellerbezug (Weg 5) hat eine eigene Wertung: Kritikalität 50, Erreichbarkeit 20, Glaubwürdigkeit 30 Punkte.
 Frist je Stufe (24 h / 7 / 30 / 90 Tage), nie später als die KEV-Frist.
 Fehlende Werte zählen 0 und stehen in `factor_breakdown.missing`, damit die Oberfläche einen unvollständigen Score kennzeichnen kann.
 
@@ -349,6 +362,9 @@ Treffer und Nicht-Treffer nach Version, Neubewertung bei KEV-Änderung (neue `ri
 Update schließt Treffer (`version_not_affected`), Downgrade öffnet ihn wieder, deaktiviertes Asset, 401 und 409,
 Inventarfunde ohne Meldung, Namenshinweise, Fehlalarm markieren und aufheben,
 SBOM-Import (`tests/test_sbom_integration.py`): purl/OSV-Treffer mit Pfad, PyPI-Namen, deb nicht abgeglichen, neue SBOM-Version,
+Abgleich ohne CVE-Daten (`tests/test_fallback.py`): Angriff ohne CVE über Produktname, CVE ohne NVD-Daten
+(gekappt auf `high`, nach Nachladen `cpe_version`), Herstellerbezug ein Treffer je Asset, allgemeiner Name und
+fremder Hersteller ohne Treffer, Fehlalarm ohne CVE,
 Empfehlungen (`tests/test_recommend.py`, Ollama simuliert): feste Bausteine, manuelle Prüfung, jede Prüfregel,
 kein Meldungstext im Faktenpaket, Ollama nicht erreichbar, abgelehnte Antwort -> Mustertext.
 

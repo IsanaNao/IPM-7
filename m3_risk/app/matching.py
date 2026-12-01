@@ -27,16 +27,17 @@ CONFIDENCE = {
 class Candidate:
     component_id: int
     asset_id: int
-    cve_id: str
+    cve_id: str | None
     match_method: str
     confidence: float
     version_status: str
     match_details: dict[str, Any]
     dependency_path: list[int] = field(default_factory=list)
+    key: str | None = None          # nur ohne CVE: "raw:<raw_item_id>" (Wege 4 und 5)
 
     @property
     def match_key(self) -> str:
-        return self.cve_id
+        return self.key or self.cve_id
 
 
 @dataclass

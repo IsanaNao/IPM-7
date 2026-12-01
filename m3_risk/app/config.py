@@ -33,4 +33,4 @@ ADVISORY_LOCK_ID = 42003003
 # Sie geht in die Fingerabdruecke ein, dadurch wird beim naechsten /run alles neu bewertet.
 # Auch noetig, wenn ein bisher ungenutzter Eingabewert (OSV, Entitaeten) erstmals verwendet wird:
 # der Wert steht dann schon im Hash, der Codepfad allein loest keine Neubewertung aus.
-MATCH_LOGIC_VERSION = "match-v1"
+MATCH_LOGIC_VERSION = "match-v2"   # v2: Wege 4 und 5 (Abgleich ohne CVE-Daten)
