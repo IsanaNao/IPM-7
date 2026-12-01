@@ -84,6 +84,8 @@ CREATE TABLE m3.sbom_components (
     vendor_country      text        CHECK (vendor_country ~ '^[A-Z]{2}$'),      -- ISO 3166-1 alpha-2, fuer vendor_exposure
     cpe23               text        CHECK (cpe23 LIKE 'cpe:2.3:%'),
     purl                text        CHECK (purl LIKE 'pkg:%'),
+    osv_ecosystem       text,                                                   -- aus der purl abgeleitet, z. B. "npm", "PyPI", "Go"
+    osv_package         text,                                                   -- Paketname wie in OSV (PyPI normalisiert); NULL = nicht abgleichbar (z. B. deb/apk)
     image_ref           text,                                                   -- nur sbom, z. B. "n8nio/n8n:1.70.1"
     sbom_sha256         text        CHECK (sbom_sha256 ~ '^[0-9a-f]{64}$'),     -- nur sbom
     is_active           boolean     NOT NULL DEFAULT true,
@@ -112,6 +114,7 @@ CREATE INDEX sbom_components_asset_idx          ON m3.sbom_components (asset_id)
 CREATE INDEX sbom_components_parent_idx         ON m3.sbom_components (parent_component_id);
 CREATE INDEX sbom_components_vendor_product_idx ON m3.sbom_components (vendor_norm, product_norm);
 CREATE INDEX sbom_components_purl_idx           ON m3.sbom_components (purl);
+CREATE INDEX sbom_components_osv_idx            ON m3.sbom_components (osv_ecosystem, osv_package) WHERE is_active;
 
 CREATE TRIGGER sbom_components_touch_updated_at BEFORE UPDATE ON m3.sbom_components
     FOR EACH ROW EXECUTE FUNCTION m3.touch_updated_at();
@@ -210,6 +213,8 @@ CREATE TABLE m3.risk_assessments (
     trust_label       text         CHECK (trust_label IN ('CONFIRMED', 'UNCONFIRMED', 'CONTRADICTORY')),
     category          text         NOT NULL,         -- M2 summaries.category zum Bewertungszeitpunkt
     factor_breakdown  jsonb        NOT NULL CHECK (jsonb_typeof(factor_breakdown) = 'object'),
+    -- Faelle, die ein Mensch pruefen muss: [{"code": "version_unknown", "text": "..."}], leer = keine
+    manual_checks     jsonb        NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(manual_checks) = 'array'),
     risk_fingerprint  text         NOT NULL,
     assessed_at       timestamptz  NOT NULL DEFAULT now(),
     -- vendor_exposure ist hoechstens medium (kein CVSS/KEV/EPSS, Namensabgleich)
@@ -319,6 +324,7 @@ SELECT
     ra.risk_level,
     ra.action_code,
     ra.deadline_at,
+    ra.manual_checks,
     ra.factor_breakdown,
     ra.assessed_at,
     (SELECT jsonb_object_agg(rec.audience, rec.text)
