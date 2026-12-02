@@ -17,13 +17,14 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from . import config, recommend
-from .matching import Candidate, match_cves
-from .risk import Policy, RiskInput, score
+from . import config, fallback, recommend
+from .matching import Candidate, MatchResult, match_cves
+from .risk import Policy, RiskInput, score, score_vendor
 
 log = logging.getLogger("m3.pipeline")
 
 CVE_CATEGORIES = {"VULNERABILITY", "ATTACK"}
+MATCHED_CATEGORIES = CVE_CATEGORIES | fallback.VENDOR_CATEGORIES
 NVD_URL = "https://nvd.nist.gov/vuln/detail/{}"
 OSV_URL = "https://osv.dev/vulnerability/{}"
 KEV_URL = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
@@ -231,6 +232,43 @@ def _evidence(conn, assessment_id: int, item, m, fact) -> None:
     rows = []
     if item["id"] is not None:
         rows.append(("report", f"Meldung: {item['title']}", "raw_item", item["id"], item["url"], None))
+    if m["match_method"] in ("name_only", "vendor_exposure"):
+        rows += _fallback_evidence(item, m)
+    else:
+        rows.append(_affected_evidence(m))
+    rows.append(("asset", f"System {m['asset_key']} ({m['asset_name']}), Kritikalität {m['criticality']}, "
+                 f"aus dem Internet erreichbar: {'ja' if m['internet_exposed'] else 'nein'}", "inventory", None, None,
+                 {"asset_id": m["asset_id"], "component_id": m["component_id"]}))
+    rows += _fact_evidence(m, fact)
+    if item["trust_label"]:
+        rows.append(("trust", f"Glaubwürdigkeit der Meldung laut M2: {item['trust_label']} ({float(item['trust_score']):.2f})",
+                     "m2_analysis", item["id"], None, {"table": "m2.trust_scores"}))
+    for claim_key, claim_text, kind, raw_id, url, ref in rows:
+        conn.execute("""INSERT INTO m3.evidence (risk_assessment_id, claim_key, claim_text, source_kind,
+                                                  raw_item_id, source_url, ref_detail)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                     (assessment_id, claim_key, claim_text, kind, raw_id, url, Jsonb(ref) if ref else None))
+
+
+def _fallback_evidence(item, m) -> list[tuple]:
+    d = m["match_details"]
+    if m["match_method"] == "vendor_exposure":
+        names = ", ".join(c["name"] for c in d.get("components", [])[:5])
+        more = f" und {d['component_count'] - 5} weitere" if d.get("component_count", 0) > 5 else ""
+        return [("vendor_match", f"Hersteller {', '.join(d.get('vendors', []))} laut Meldung betroffen; "
+                 f"{d.get('component_count', 0)} Komponenten auf {m['asset_key']}: {names}{more}",
+                 "m2_analysis", item["id"], None, {"table": "m2.entities", "entity_type": "VENDOR"})]
+    text = (f"Produktname \"{d.get('matched_product')}\" aus der Meldung passt zu {m['component_name']}"
+            + (f" (Hersteller {d['matched_vendor']})" if d.get("matched_vendor") else "")
+            + f"; Version {d.get('component_version') or 'unbekannt'} nicht geprüft")
+    if d.get("reason") == "cve_without_data":
+        text += f"; zu {m['cve_id']} liegen noch keine NVD/OSV-Daten vor"
+    if not m["is_direct"] and m.get("path_names"):
+        text += f"; enthalten in {' -> '.join(m['path_names'][:-1])}"
+    return [("name_match", text, "m2_analysis", item["id"], None, {"table": "m2.entities", "entity_type": "PRODUCT"})]
+
+
+def _affected_evidence(m) -> tuple:
     rule = (m["match_details"].get("rules") or [{}])[0]
     bounds = ", ".join(f"{k.replace('version_', '')}={v}" for k, v in rule.items() if k.startswith("version_"))
     version = m["match_details"].get("component_version") or "unbekannt"
@@ -243,10 +281,11 @@ def _evidence(conn, assessment_id: int, item, m, fact) -> None:
         text = f"{m['component_name']} ist laut {source} betroffen, Version {version} ist nicht sicher vergleichbar"
     if not m["is_direct"] and m.get("path_names"):
         text += f"; enthalten in {' -> '.join(m['path_names'][:-1])}"
-    rows.append(("affected_version", text, "cve_affected", None, source_url, rule))
-    rows.append(("asset", f"System {m['asset_key']} ({m['asset_name']}), Kritikalität {m['criticality']}, "
-                 f"aus dem Internet erreichbar: {'ja' if m['internet_exposed'] else 'nein'}", "inventory", None, None,
-                 {"asset_id": m["asset_id"], "component_id": m["component_id"]}))
+    return ("affected_version", text, "cve_affected", None, source_url, rule)
+
+
+def _fact_evidence(m, fact) -> list[tuple]:
+    rows: list[tuple] = []
     if fact:
         if fact["cvss_score"] is not None:
             rows.append(("cvss", f"CVSS {fact['cvss_score']} (Version {fact['cvss_version']})", "cve_fact", None,
@@ -258,14 +297,7 @@ def _evidence(conn, assessment_id: int, item, m, fact) -> None:
         if fact["epss_score"] is not None:
             rows.append(("epss", f"EPSS {float(fact['epss_score']):.3f} (Wahrscheinlichkeit einer Ausnutzung in 30 Tagen)",
                          "cve_fact", None, EPSS_URL, {"field": "epss_score"}))
-    if item["trust_label"]:
-        rows.append(("trust", f"Glaubwürdigkeit der Meldung laut M2: {item['trust_label']} ({float(item['trust_score']):.2f})",
-                     "m2_analysis", item["id"], None, {"table": "m2.trust_scores"}))
-    for claim_key, claim_text, kind, raw_id, url, ref in rows:
-        conn.execute("""INSERT INTO m3.evidence (risk_assessment_id, claim_key, claim_text, source_kind,
-                                                  raw_item_id, source_url, ref_detail)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                     (assessment_id, claim_key, claim_text, kind, raw_id, url, Jsonb(ref) if ref else None))
+    return rows
 
 
 def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force: set[int] = frozenset()) -> int:
@@ -298,6 +330,7 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
             trust_score=_f(item["trust_score"]),
             match_confidence=float(m["confidence"]),
             version_status=m["version_status"],
+            attack_reported=m["cve_id"] is None and item["category"] == "ATTACK",
         )
         fp = fingerprint({"logic": config.MATCH_LOGIC_VERSION, "policy": policy.version, "input": inp.__dict__,
                           "method": m["match_method"], "category": item["category"],
@@ -305,10 +338,12 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
                           "fixed": recommend.fixed_version(m["match_details"]), "rec": recommend.PROMPT_VERSION})
         if fp == m["current_fp"] and m["id"] not in force:
             continue
-        r = score(inp, policy, now)
+        branch = "vendor_exposure" if m["match_method"] == "vendor_exposure" else "cve"
+        r = score_vendor(inp, policy, now) if branch == "vendor_exposure" else score(inp, policy, now, m["match_method"])
         checks = recommend.manual_checks(version_status=m["version_status"], match_method=m["match_method"],
                                          is_direct=m["is_direct"], trust_label=item["trust_label"],
-                                         cvss_score=inp.cvss_score, kev_listed=inp.kev_listed)
+                                         cvss_score=inp.cvss_score, kev_listed=inp.kev_listed,
+                                         has_cve=m["cve_id"] is not None)
         if m["current_id"]:
             conn.execute("UPDATE m3.risk_assessments SET is_current=false WHERE id=%s", (m["current_id"],))
         new_id = conn.execute("""
@@ -317,8 +352,8 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
                cvss_score, cvss_version, kev_listed, kev_due_date, epss_score, asset_criticality,
                internet_exposed, match_confidence, trust_score, trust_label, category, factor_breakdown,
                manual_checks, risk_fingerprint, assessed_at)
-            VALUES (%s,'cve',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-            (m["id"], r.score, r.risk_level, r.action_code, r.deadline_at, policy.version,
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (m["id"], branch, r.score, r.risk_level, r.action_code, r.deadline_at, policy.version,
              inp.cvss_score, fact["cvss_version"] if fact else None, inp.kev_listed, inp.kev_due_date,
              inp.epss_score, inp.asset_criticality, inp.internet_exposed, inp.match_confidence,
              inp.trust_score, item["trust_label"], item["category"], Jsonb(_jsonable(r.factor_breakdown)),
@@ -334,13 +369,33 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
 
 # ---------------------------------------------------------------- Lauf
 
-def process_item(conn, item, facts, policy: Policy, match_fp: str, risk_fp: str, now: datetime,
-                 rematch: bool) -> str:
+def find_candidates(conn, item, affected: dict, entities: list[list]) -> MatchResult:
+    """Wege 1-3 ueber die CVE; Weg 4 (Produktname) fuer Meldungen ohne CVE oder fuer CVEs ohne NVD/OSV-Daten;
+    Weg 5 (Hersteller) fuer Regulierung/Geopolitik ohne CVE."""
     cves = list(item["cve_ids"] or [])
-    status_if_empty = "no_match" if cves or item["category"] in CVE_CATEGORIES else "skipped"
+    result = match_cves(conn, cves)
+    if cves:
+        without_data = [c for c in cves if c not in affected]
+        extra = fallback.match_by_name(conn, item["id"], entities, without_data) if without_data else None
+    elif item["category"] in fallback.NAME_CATEGORIES:
+        extra = fallback.match_by_name(conn, item["id"], entities, None)
+    elif item["category"] in fallback.VENDOR_CATEGORIES:
+        extra = fallback.match_vendor(conn, item["id"], entities)
+    else:
+        extra = None
+    if extra:
+        for key, cand in extra.candidates.items():
+            result.candidates.setdefault(key, cand)
+    return result
+
+
+def process_item(conn, item, facts, policy: Policy, match_fp: str, risk_fp: str, now: datetime,
+                 rematch: bool, affected: dict | None = None, entities: list[list] | None = None) -> str:
+    cves = list(item["cve_ids"] or [])
+    status_if_empty = "no_match" if cves or item["category"] in MATCHED_CATEGORIES else "skipped"
     reopened: set[int] = set()
     if rematch:
-        result = match_cves(conn, cves)                 # Wege ohne CVE (Name, Hersteller) folgen in PR 3
+        result = find_candidates(conn, item, affected or {}, entities or [])
         reopened = reconcile_matches(conn, item["id"], result.candidates, result.not_affected)
     assess_matches(conn, item, facts, policy, now, force=reopened)
     has_open = conn.execute("SELECT 1 FROM m3.matches WHERE raw_item_id=%s AND status='open' LIMIT 1",
@@ -411,7 +466,8 @@ def run(conn, policy: Policy) -> dict[str, int]:
         stats["processed"] += 1
         try:
             with conn.transaction():
-                status = process_item(conn, it, facts, policy, mfp, rfp, now, rematch)
+                status = process_item(conn, it, facts, policy, mfp, rfp, now, rematch,
+                                      affected, entities.get(it["id"], []))
             stats["matched" if status == "done" else status] += 1
         except Exception as exc:  # eine fehlerhafte Meldung darf den Lauf nicht stoppen
             log.exception("M3: Meldung %s fehlgeschlagen", it["id"])

@@ -121,7 +121,7 @@ def test_import_and_first_run(client, db):
 
     r = client.post("/run", headers=H)
     assert r.status_code == 200, r.text
-    assert r.json() == {"processed": 3, "matched": 2, "no_match": 0, "skipped": 1, "failed": 0, "inventory": 1,
+    assert r.json() == {"processed": 3, "matched": 2, "no_match": 1, "skipped": 0, "failed": 0, "inventory": 1,  # REGULATION ohne Hersteller-Entitaet: jetzt abgeglichen (Weg 5), aber kein Treffer
                         "llm_passed": 0, "llm_fallback": 0, "llm_unavailable": 0}
 
     f = findings(conn)
@@ -135,7 +135,7 @@ def test_import_and_first_run(client, db):
     assert (web["match_method"], web["version_status"]) == ("cpe_product_only", "unknown")
 
     status = {r["raw_item_id"]: r["status"] for r in conn.execute("SELECT * FROM m3.processing").fetchall()}
-    assert status[ids["reg"]] == "skipped"
+    assert status[ids["reg"]] == "no_match"             # Weg 5 geprueft, keine Hersteller-Entitaet
 
 
 def test_second_run_is_idempotent(client, db):

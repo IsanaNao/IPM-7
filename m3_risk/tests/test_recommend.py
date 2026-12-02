@@ -69,7 +69,8 @@ def test_manual_check_codes():
         "cvss_score": 7.0, "kev_listed": False, **kw})]
     assert codes() == []
     assert codes(is_direct=False) == ["indirect"]
-    assert codes(match_method="vendor_exposure") == ["name_only"]
+    assert codes(match_method="vendor_exposure") == ["vendor_exposure"]
+    assert codes(match_method="name_only") == ["name_only"]
     assert codes(trust_label="CONTRADICTORY") == ["report_contradictory"]
     assert codes(cvss_score=None) == ["no_severity"]
     assert codes(cvss_score=None, kev_listed=True) == []          # KEV reicht als Schweregrad
