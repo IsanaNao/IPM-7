@@ -1,0 +1,73 @@
+# Tests aller Module bei jedem Pull Request und jedem Push auf main (Arbeitspaket M1, CI).
+# Die Datenbank wird wie beim ersten Start von Docker aus db/init/ aufgebaut (alphabetisch).
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: argos
+          POSTGRES_PASSWORD: argos
+          POSTGRES_DB: argos
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U argos"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: argos
+      PGPASSWORD: argos
+      PGDATABASE: argos
+      M3_TEST_DATABASE_URL: postgresql://argos:argos@localhost:5432/argos
+      M4_TEST_DATABASE_URL: postgresql://argos:argos@localhost:5432/argos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Datenbank aus db/init aufbauen
+        run: |
+          for f in $(ls db/init/*.sql | LC_ALL=C sort); do
+            echo "== $f"
+            psql -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Rauchtests der Schemas (M3, M4)
+        run: |
+          psql -v ON_ERROR_STOP=1 -q -f m3_risk/tests/m3_schema_smoke.sql
+          psql -v ON_ERROR_STOP=1 -q -f m4_api/tests/m4_schema_smoke.sql
+
+      - name: Abhaengigkeiten
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r m1_ingest/requirements-dev.txt -r m2_analysis/requirements.txt \
+                      -r m3_risk/requirements-dev.txt -r m4_api/requirements-dev.txt pytest
+
+      - name: M1
+        working-directory: m1_ingest
+        run: python -m pytest -q tests
+
+      - name: M2
+        working-directory: m2_analysis
+        run: python -m pytest -q tests
+
+      - name: M3 (mit Datenbank)
+        working-directory: m3_risk
+        run: python -m pytest -q tests
+
+      - name: M4 (mit Datenbank)
+        working-directory: m4_api
+        run: python -m pytest -q tests
