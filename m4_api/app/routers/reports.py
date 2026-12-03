@@ -198,6 +198,11 @@ def get_report(raw_item_id: int, _: dict = Depends(current_user), conn: psycopg.
             ORDER BY status, array_position(%(levels)s::text[], risk_level), risk_score DESC""",
         {"id": raw_item_id, "levels": list(RISK_LEVELS)}).fetchall()
 
+    dates = conn.execute(
+        """SELECT published_at, cve_published_at, kev_added_at, cluster_first_at, event_start_at,
+                  first_known_at, first_known_source
+             FROM m4.report_dates WHERE raw_item_id = %s""", (raw_item_id,)).fetchone()
+
     status = conn.execute(
         """SELECT st.status, st.note, st.updated_at, u.username AS updated_by
              FROM m4.item_status st LEFT JOIN m4.users u ON u.id = st.updated_by
@@ -212,6 +217,7 @@ def get_report(raw_item_id: int, _: dict = Depends(current_user), conn: psycopg.
         "relations": relations,
         "cve_facts": cve_facts,
         "findings": findings,
+        "dates": dates,
         "status": status or {"status": "new", "note": None, "updated_at": None, "updated_by": None},
     }
 

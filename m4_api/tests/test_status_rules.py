@@ -17,6 +17,7 @@ pytestmark = pytest.mark.skipif(not DB_URL, reason="M4_TEST_DATABASE_URL nicht g
 
 N = random.randint(10000, 99999)
 PASSWORD = "rules-test-password"
+CVE_OLD = f"CVE-2099-{N}7"
 
 
 @pytest.fixture(scope="module")
@@ -30,7 +31,7 @@ def data():
     src = conn.execute("""INSERT INTO public.sources (name, url, connector, source_type)
                           VALUES (%s, 'https://example.invalid', 'rss', 'press') RETURNING id""", (f"m4-rules-{N}",)).fetchone()["id"]
     ids = {}
-    # (Schluessel, Alter in Tagen, Trust-Score, Label, Kategorie)
+    # (Schluessel, Alter ab Veroeffentlichung in Tagen, Trust-Score, Label, Kategorie)
     for key, age, trust, label, category in [
         ("old_weak", 40, 0.30, "UNCONFIRMED", "ATTACK"),
         ("old_strong", 40, 0.90, "CONFIRMED", "VULNERABILITY"),
@@ -38,14 +39,21 @@ def data():
         ("old_contra", 40, 0.20, "CONTRADICTORY", "ATTACK"),
         ("old_manual", 40, 0.30, "UNCONFIRMED", "ATTACK"),
         ("old_unscored", 40, None, None, None),
+        # Ohne Veroeffentlichungsdatum, aber vor langer Zeit abgerufen: Alter darf nicht ab dem Abruf zaehlen
+        ("no_date", None, 0.30, "UNCONFIRMED", "ATTACK"),
+        # Neue Meldung ueber eine alte Luecke (CVE seit 2 Jahren oeffentlich, seit 1 Jahr in KEV)
+        ("old_cve", 2, 0.30, "UNCONFIRMED", "ATTACK"),
     ]:
         rid = conn.execute(
             """INSERT INTO public.raw_items (source_id, external_id, url, title, body, title_de, body_de, translation_status,
                                              content_hash, published_at)
-               VALUES (%s, %s, %s, %s, '', %s, '', 'not_needed', md5(%s) || md5(%s), now() - make_interval(days => %s))
+               VALUES (%s, %s, %s, %s, '', %s, '', 'not_needed', md5(%s) || md5(%s),
+                       CASE WHEN %s::int IS NULL THEN NULL ELSE now() - make_interval(days => %s::int) END)
                RETURNING id""",
-            (src, key, f"https://example.invalid/{key}", f"Regeltest {key} {N}", f"Regeltest {key} {N}", key, str(N), age),
+            (src, key, f"https://example.invalid/{key}", f"Regeltest {key} {N}", f"Regeltest {key} {N}", key, str(N), age, age),
         ).fetchone()["id"]
+        if age is None:
+            conn.execute("UPDATE public.raw_items SET fetched_at = now() - interval '400 days' WHERE id = %s", (rid,))
         ids[key] = rid
         if trust is not None:
             conn.execute("INSERT INTO m2.summaries (raw_item_id, summary_text, category, model_name) VALUES (%s, 'x', %s, 't')",
@@ -54,6 +62,9 @@ def data():
                                 corroboration_score, primary_source_score, recency_score, contradiction_score,
                                 score_breakdown, reasoning, scoring_version)
                             VALUES (%s, %s, %s, 0.5, 0.5, 0, 0.5, 1, '{}', 'x', 't')""", (rid, trust, label))
+    conn.execute("""INSERT INTO public.cve_facts (cve_id, published_at, kev_listed, kev_date_added)
+                    VALUES (%s, now() - interval '2 years', true, current_date - 365)""", (CVE_OLD,))
+    conn.execute("UPDATE public.raw_items SET cve_ids = %s WHERE id = %s", ([CVE_OLD], ids["old_cve"]))
     # Von Hand bearbeitet: darf eine Regel mit from_status=new nicht anfassen
     conn.execute("INSERT INTO m4.item_status (raw_item_id, status, note) VALUES (%s, 'in_progress', 'Ticket 42')",
                  (ids["old_manual"],))
@@ -64,6 +75,7 @@ def data():
     conn.execute("DELETE FROM m2.trust_scores WHERE raw_item_id = ANY(%s)", (raw,))
     conn.execute("DELETE FROM m2.summaries WHERE raw_item_id = ANY(%s)", (raw,))
     conn.execute("DELETE FROM public.raw_items WHERE id = ANY(%s)", (raw,))
+    conn.execute("DELETE FROM public.cve_facts WHERE cve_id = %s", (CVE_OLD,))
     conn.execute("DELETE FROM public.sources WHERE id = %s", (src,))
     conn.close()
 
@@ -92,7 +104,8 @@ def admin(client):
     return headers(client, "admin")
 
 
-OLD_WEAK = {"name": "Alte unbestaetigte Meldungen", "target_status": "irrelevant", "min_age_days": 30, "max_trust": 0.5}
+OLD_WEAK = {"name": "Alte unbestaetigte Meldungen", "target_status": "irrelevant", "min_age_amount": 30,
+            "min_age_unit": "days", "max_trust": 0.5, "schedule": "always"}
 
 
 def status_of(db, raw_item_id):
@@ -114,9 +127,20 @@ def test_rule_needs_condition(client, admin):
 def test_preview_matches_only_intended(client, admin, data):
     r = client.post("/api/status-rules/preview", headers=admin, json=OLD_WEAK).json()
     found = {s["id"] for s in r["sample"]} & set(data.values())
-    # alt + schwach + Status neu: old_weak und old_contra; nicht neu, nicht stark, nicht von Hand bearbeitet, nicht unbewertet
-    assert found == {data["old_weak"], data["old_contra"]}
-    assert r["count"] >= 2
+    # alt + schwach + Status neu: old_weak und old_contra; nicht neu, nicht stark, nicht von Hand bearbeitet,
+    # nicht unbewertet und nicht ohne Veroeffentlichungsdatum (auch wenn vor 400 Tagen abgerufen)
+    assert found == {data["old_weak"], data["old_contra"], data["old_cve"]}
+    assert r["count"] >= 3
+
+
+@pytest.mark.parametrize("amount, unit, expected", [
+    (5, "weeks", True), (1, "months", True), (2, "months", False), (1, "years", False), (39, "days", True), (41, "days", False),
+])
+def test_age_units(client, admin, data, amount, unit, expected):
+    rule = {**OLD_WEAK, "min_age_amount": amount, "min_age_unit": unit}
+    ids = {s["id"] for s in client.post("/api/status-rules/preview", headers=admin, json=rule).json()["sample"]}
+    assert (data["old_weak"] in ids) is expected
+    assert data["no_date"] not in ids
 
 
 def test_create_and_apply(client, admin, data, db):
@@ -143,7 +167,7 @@ def test_open_rule_keeps_note(client, admin, data, db):
     """from_status=open erfasst auch 'in Bearbeitung'; die vorhandene Notiz bleibt erhalten."""
     rule = client.post("/api/status-rules", headers=admin, json={
         "name": "Widerspruechliche und Haengengebliebene", "target_status": "done", "from_status": "open",
-        "min_age_days": 30, "trust_labels": ["UNCONFIRMED"], "categories": ["ATTACK"]}).json()
+        "min_age_amount": 30, "trust_labels": ["UNCONFIRMED"], "categories": ["ATTACK"]}).json()
     client.post("/api/status-rules/run", headers=admin)
     manual = status_of(db, data["old_manual"])
     assert manual["status"] == "done" and manual["note"].startswith("Ticket 42") and "Haengengebliebene" in manual["note"]
@@ -151,7 +175,7 @@ def test_open_rule_keeps_note(client, admin, data, db):
     r = client.patch(f"/api/status-rules/{rule['id']}", headers=admin, json={"categories": None})
     assert r.status_code == 200 and r.json()["categories"] is None
     r = client.patch(f"/api/status-rules/{rule['id']}", headers=admin,
-                     json={"min_age_days": None, "trust_labels": None})
+                     json={"min_age_amount": None, "trust_labels": None})
     assert r.status_code == 422
     assert client.delete(f"/api/status-rules/{rule['id']}", headers=admin).status_code == 204
 
@@ -164,3 +188,52 @@ def test_internal_run_for_n8n(client, data, db):
     assert status_of(db, data["old_weak"])["status"] == "irrelevant"
     entry = db.execute("SELECT username FROM m4.audit_log WHERE entity = 'status_rule' ORDER BY id DESC LIMIT 1").fetchone()
     assert entry["username"] == "Regel"
+
+
+def test_schedule_only_due_rules_run_from_n8n(client, admin, data, db):
+    """n8n ruft alle 15 Minuten auf; eine taegliche Regel laeuft nur, wenn ihr letzter Lauf ~24 h her ist."""
+    db.execute("DELETE FROM m4.status_rules")
+    db.execute("DELETE FROM m4.item_status WHERE raw_item_id = ANY(%s)", ([data["old_weak"], data["old_contra"]],))
+    rule = client.post("/api/status-rules", headers=admin, json={**OLD_WEAK, "schedule": "daily"}).json()
+    assert rule["schedule"] == "daily"
+    run = lambda: client.post("/status-rules/run", headers={"X-API-Key": "dev-internal-key"}).json()  # noqa: E731
+    assert run()["applied"] >= 2                                     # noch nie gelaufen: faellig
+    db.execute("DELETE FROM m4.item_status WHERE raw_item_id = %s", (data["old_weak"],))
+    assert run()["rules"] == []                                      # gerade gelaufen: nicht faellig
+    assert status_of(db, data["old_weak"])["status"] == "new"
+    db.execute("UPDATE m4.status_rules SET last_run_at = now() - interval '25 hours' WHERE id = %s", (rule["id"],))
+    assert run()["applied"] >= 1                                     # wieder faellig
+    assert status_of(db, data["old_weak"])["status"] == "irrelevant"
+    # "Jetzt anwenden" fuehrt auch nicht faellige Regeln aus
+    db.execute("DELETE FROM m4.item_status WHERE raw_item_id = %s", (data["old_weak"],))
+    assert client.post("/api/status-rules/run", headers=admin).json()["applied"] >= 1
+
+
+def test_first_known_date_from_cve(client, admin, data, db):
+    """Eine heutige Meldung ueber eine Luecke, die seit 2 Jahren oeffentlich ist, gilt als alt (Standard first_known)."""
+    db.execute("DELETE FROM m4.item_status WHERE raw_item_id = %s", (data["old_cve"],))   # fruehere Tests
+    dates = db.execute("SELECT * FROM m4.report_dates WHERE raw_item_id = %s", (data["old_cve"],)).fetchone()
+    assert dates["first_known_source"] == "cve" and dates["first_known_at"] < dates["published_at"]
+    one_year = {**OLD_WEAK, "min_age_amount": 1, "min_age_unit": "years"}
+    ids = lambda rule: {x["id"] for x in client.post("/api/status-rules/preview", headers=admin, json=rule).json()["sample"]}  # noqa: E731
+    assert data["old_cve"] in ids(one_year)
+    assert data["old_cve"] not in ids({**one_year, "age_basis": "report"})       # nur Datum der Meldung: neu
+    sample = client.post("/api/status-rules/preview", headers=admin, json=one_year).json()["sample"]
+    assert [x["first_known_source"] for x in sample if x["id"] == data["old_cve"]] == ["cve"]
+
+
+def test_first_known_date_from_kev_and_cluster(data, db):
+    """KEV-Aufnahme und fruehere Meldungen im selben Cluster zaehlen ebenfalls."""
+    db.execute("UPDATE public.cve_facts SET published_at = NULL WHERE cve_id = %s", (CVE_OLD,))
+    row = db.execute("SELECT first_known_source FROM m4.report_dates WHERE raw_item_id = %s", (data["old_cve"],)).fetchone()
+    assert row["first_known_source"] == "kev"
+    db.execute("UPDATE public.cve_facts SET kev_date_added = NULL WHERE cve_id = %s", (CVE_OLD,))
+    cluster = db.execute("INSERT INTO m2.clusters (cluster_name) VALUES ('t') RETURNING id").fetchone()["id"]
+    try:
+        db.execute("INSERT INTO m2.cluster_members (cluster_id, raw_item_id) VALUES (%s, %s), (%s, %s)",
+                   (cluster, data["old_cve"], cluster, data["old_strong"]))
+        row = db.execute("SELECT first_known_source, first_known_at FROM m4.report_dates WHERE raw_item_id = %s",
+                         (data["old_cve"],)).fetchone()
+        assert row["first_known_source"] == "cluster"
+    finally:
+        db.execute("DELETE FROM m2.clusters WHERE id = %s", (cluster,))

@@ -2,31 +2,47 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api.js'
 import { Card, Empty, ErrorBox, Loading, StatusBadge, TrustBadge, useApi } from '../components/ui.jsx'
-import { CATEGORY, STATUS, TRUST, formatDate, label } from '../labels.js'
+import { CATEGORY, DATE_SOURCE, STATUS, TRUST, formatDate, label } from '../labels.js'
 
 const TARGETS = { irrelevant: 'Nicht relevant', done: 'Erledigt', in_progress: 'In Bearbeitung' }
+const AGE_UNITS = { days: 'Tagen', weeks: 'Wochen', months: 'Monaten', years: 'Jahren' }
+const AGE_BASIS = {
+  first_known: 'dem ersten bekannten Datum',
+  report: 'dieser Meldung',
+}
+const SCHEDULES = {
+  always: 'bei jedem Lauf (alle 15 Minuten)',
+  hourly: 'stündlich',
+  daily: 'täglich',
+  weekly: 'wöchentlich',
+  monthly: 'monatlich',
+}
 const FROM = { new: 'nur Meldungen mit Status „Neu“', open: 'Meldungen mit Status „Neu“ oder „In Bearbeitung“' }
 
 // Typische Szenarien als Startpunkt
 const TEMPLATES = [
-  { name: 'Alte unbestätigte Meldungen', target_status: 'irrelevant', min_age_days: 30, max_trust: 0.5,
-    hint: 'Älter als 30 Tage und wenig glaubwürdig: wird nicht mehr relevant.' },
+  { name: 'Alte unbestätigte Meldungen', target_status: 'irrelevant', min_age_amount: 1, min_age_unit: 'months', max_trust: 0.5,
+    hint: 'Vor mehr als einem Monat veröffentlicht und wenig glaubwürdig: wird nicht mehr relevant.' },
   { name: 'Widersprüchliche Meldungen ohne Bezug', target_status: 'irrelevant', trust_labels: ['CONTRADICTORY'], affected: false,
     hint: 'Andere Quellen widersprechen, und kein eigenes System ist betroffen.' },
-  { name: 'Betrifft uns nicht', target_status: 'done', min_age_days: 14, affected: false,
-    hint: 'Nach 14 Tagen ohne Treffer im eigenen Inventar abhaken.' },
+  { name: 'Betrifft uns nicht', target_status: 'done', min_age_amount: 2, min_age_unit: 'weeks', affected: false,
+    hint: 'Zwei Wochen nach Veröffentlichung ohne Treffer im eigenen Inventar abhaken.' },
   { name: 'Regulatorik und Geopolitik ohne Bezug', target_status: 'irrelevant', categories: ['REGULATION', 'GEOPOLITICS'], affected: false,
     hint: 'Allgemeine Nachrichten ohne betroffenes System.' },
   { name: 'Bestätigte Treffer vormerken', target_status: 'in_progress', trust_labels: ['CONFIRMED'], affected: true,
     hint: 'Bestätigte Meldungen mit eigenem betroffenem System direkt in Bearbeitung nehmen.' },
 ]
 
-const EMPTY = { name: '', is_active: true, from_status: 'new', target_status: 'irrelevant', min_age_days: null,
+const EMPTY = { name: '', is_active: true, from_status: 'new', target_status: 'irrelevant', schedule: 'daily',
+                min_age_amount: null, min_age_unit: 'days', age_basis: 'first_known',
                 max_trust: null, trust_labels: null, categories: null, affected: null }
 
 function describe(rule) {
   const parts = []
-  if (rule.min_age_days) parts.push(`älter als ${rule.min_age_days} Tage`)
+  if (rule.min_age_amount) {
+    const since = `seit mehr als ${rule.min_age_amount} ${AGE_UNITS[rule.min_age_unit]}`
+    parts.push(rule.age_basis === 'report' ? `${since} gemeldet` : `${since} bekannt`)
+  }
   if (rule.max_trust) parts.push(`Glaubwürdigkeit unter ${Math.round(rule.max_trust * 100)} %`)
   if (rule.trust_labels?.length) parts.push(`bewertet als ${rule.trust_labels.map((l) => label(TRUST, l)).join(' oder ')}`)
   if (rule.categories?.length) parts.push(`Kategorie ${rule.categories.map((c) => label(CATEGORY, c)).join(' oder ')}`)
@@ -48,10 +64,10 @@ function RuleForm({ initial, onCancel, onSaved }) {
   const [preview, setPreview] = useState(null)
   const [error, setError] = useState(null)
   const set = (changes) => setRule((r) => ({ ...r, ...changes }))
-  const hasCondition = ['min_age_days', 'max_trust', 'trust_labels', 'categories', 'affected'].some((k) => rule[k] !== null && rule[k] !== undefined)
+  const hasCondition = ['min_age_amount', 'max_trust', 'trust_labels', 'categories', 'affected'].some((k) => rule[k] !== null && rule[k] !== undefined)
 
   // Vorschau neu berechnen, sobald sich die Regel aendert (kurz verzoegert)
-  const key = JSON.stringify([rule.from_status, rule.target_status, rule.min_age_days, rule.max_trust, rule.trust_labels, rule.categories, rule.affected])
+  const key = JSON.stringify([rule.from_status, rule.target_status, rule.min_age_amount, rule.min_age_unit, rule.age_basis, rule.max_trust, rule.trust_labels, rule.categories, rule.affected])
   useEffect(() => {
     if (!hasCondition) { setPreview(null); return undefined }
     const timer = setTimeout(() => {
@@ -84,10 +100,26 @@ function RuleForm({ initial, onCancel, onSaved }) {
       <fieldset className="rule-block">
         <legend>Wenn eine Meldung …</legend>
         <div className="rule-line">
-          <label className="check"><input type="checkbox" checked={rule.min_age_days !== null}
-            onChange={(e) => set({ min_age_days: e.target.checked ? 30 : null })} /> älter ist als</label>
-          <input type="number" min="1" max="3650" className="num-input" disabled={rule.min_age_days === null}
-                 value={rule.min_age_days ?? ''} onChange={(e) => set({ min_age_days: e.target.value ? Number(e.target.value) : 1 })} /> Tage
+          <label className="check"><input type="checkbox" checked={rule.min_age_amount !== null}
+            onChange={(e) => set({ min_age_amount: e.target.checked ? 30 : null })} /> seit mehr als</label>
+          <input type="number" min="1" max="3650" className="num-input" disabled={rule.min_age_amount === null}
+                 value={rule.min_age_amount ?? ''}
+                 onChange={(e) => set({ min_age_amount: Math.max(1, Number(e.target.value) || 1) })} />
+          <select value={rule.min_age_unit} disabled={rule.min_age_amount === null} aria-label="Zeiteinheit"
+                  onChange={(e) => set({ min_age_unit: e.target.value })}>
+            {Object.entries(AGE_UNITS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
+          </select>
+          bekannt ist, gemessen ab
+          <select value={rule.age_basis} disabled={rule.min_age_amount === null} aria-label="Bezugsdatum"
+                  onChange={(e) => set({ age_basis: e.target.value })}>
+            {Object.entries(AGE_BASIS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
+          </select>
+          <span className="muted small hint-inline">
+            {rule.age_basis === 'report'
+              ? 'Nur das Veröffentlichungsdatum dieser Meldung zählt.'
+              : 'Frühestes belegtes Datum: diese Meldung, Veröffentlichung der CVE, Aufnahme in CISA KEV, frühere Meldungen zum selben Sachverhalt oder Beginn des Ereignisses.'}
+            {' '}Der Abrufzeitpunkt zählt nie; ohne bekanntes Datum trifft die Bedingung nicht zu.
+          </span>
         </div>
         <div className="rule-line">
           <label className="check"><input type="checkbox" checked={rule.max_trust !== null}
@@ -136,6 +168,12 @@ function RuleForm({ initial, onCancel, onSaved }) {
             {Object.entries(FROM).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
           </select>
         </div>
+        <div className="rule-line">
+          <span>Ausführen</span>
+          <select value={rule.schedule} onChange={(e) => set({ schedule: e.target.value })}>
+            {Object.entries(SCHEDULES).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
+          </select>
+        </div>
         {rule.from_status === 'open' && (
           <p className="small tone-warn">Achtung: Die Regel ändert dann auch Meldungen, die jemand gerade bearbeitet.</p>
         )}
@@ -154,7 +192,10 @@ function RuleForm({ initial, onCancel, onSaved }) {
                 {preview.sample.map((m) => (
                   <li key={m.id}>
                     <Link to={`/reports/${m.id}`} target="_blank">{m.title}</Link>{' '}
-                    <span className="muted">· {formatDate(m.published_at, false)}</span>{' '}
+                    <span className="muted">
+                      · {m.first_known_at ? `bekannt seit ${formatDate(m.first_known_at, false)}` : 'ohne Datum'}
+                      {m.first_known_source && m.first_known_source !== 'report' && ` (${label(DATE_SOURCE, m.first_known_source)})`}
+                    </span>{' '}
                     {m.trust_label && <TrustBadge label={m.trust_label} score={m.trust_score} />}
                   </li>
                 ))}
@@ -204,7 +245,7 @@ export default function Automation() {
           <h1>Automatik</h1>
           <p className="muted">
             Regeln setzen den Bearbeitungsstatus von Meldungen automatisch, z. B. alte, unbestätigte Meldungen auf „Nicht relevant“.
-            Sie laufen alle 15 Minuten und ändern standardmäßig nur Meldungen, die noch niemand bearbeitet hat.
+            Jede Regel läuft nach ihrem eigenen Zeitplan (z. B. täglich) und ändert standardmäßig nur Meldungen, die noch niemand bearbeitet hat.
           </p>
         </div>
         <div className="row">
@@ -244,7 +285,7 @@ export default function Automation() {
         <Card title="Regeln">
           {rules.length === 0 ? <Empty>Noch keine Regeln. Am einfachsten mit einer Vorlage beginnen.</Empty> : (
             <table className="table">
-              <thead><tr><th>Regel</th><th>Dann</th><th>Zuletzt</th><th>Aktiv</th><th /></tr></thead>
+              <thead><tr><th>Regel</th><th>Dann</th><th>Ausführen</th><th>Zuletzt</th><th>Aktiv</th><th /></tr></thead>
               <tbody>
                 {rules.map((r) => (
                   <tr key={r.id} className={r.is_active ? '' : 'row-resolved'}>
@@ -254,6 +295,12 @@ export default function Automation() {
                       <div className="muted small">{FROM[r.from_status]}</div>
                     </td>
                     <td><StatusBadge status={r.target_status} /></td>
+                    <td>
+                      <select value={r.schedule} aria-label="Ausführen"
+                              onChange={(e) => act(() => api(`/api/status-rules/${r.id}`, { method: 'PATCH', body: { schedule: e.target.value } }))}>
+                        {Object.entries(SCHEDULES).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
+                      </select>
+                    </td>
                     <td className="small">
                       {r.last_run_at ? <>{formatDate(r.last_run_at)}<div className="muted">{r.last_run_count} geändert</div></> : <span className="muted">noch nicht</span>}
                     </td>

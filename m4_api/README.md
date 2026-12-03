@@ -30,7 +30,7 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | GET | `/api/dashboard` | viewer | Kennzahlen fuer die Startseite und die wichtigsten offenen Treffer |
 | GET | `/api/reports` | viewer | Meldungen. Filter: `q` (Titel, Zusammenfassung, CVE), `category`, `trust_label`, `min_risk`, `affected`, `analyzed`, `status`, `source_id`; `sort` = `newest`, `risk`, `trust`; `limit`, `offset` |
 | GET | `/api/reports/progress` | viewer | Wie viele Meldungen uebersetzt und von M2 analysiert sind |
-| GET | `/api/reports/{id}` | viewer | Meldung mit Zusammenfassung, Trust-Begruendung, Entitaeten, Cluster, Widerspruechen, CVE-Fakten, Treffern (inkl. Empfehlung und Belegen) und Status |
+| GET | `/api/reports/{id}` | viewer | Meldung mit `dates` (erstmals bekannt), Zusammenfassung, Trust-Begruendung, Entitaeten, Cluster, Widerspruechen, CVE-Fakten, Treffern (inkl. Empfehlung und Belegen) und Status |
 | PUT | `/api/reports/{id}/status` | analyst | Bearbeitungsstatus `{"status", "note"}` |
 | GET | `/api/findings` | viewer | Offene Treffer (`m3.findings_current`). Filter: `q`, `min_risk`, `asset_id`, `origin` (`report`/`inventory`), `status`, `overdue`; `sort` = `risk`, `deadline`, `newest` |
 | GET | `/api/findings/{match_id}` | viewer | Ein Treffer, auch erledigte (`m3.findings_history`) |
@@ -45,11 +45,11 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | GET, POST | `/api/recipients` | admin | Empfaenger mit eigener Regel: `name`, `audience`, `channel` (`email`, `telegram`, `webhook`), `address`, `webhook_format`, `min_risk_level`, `timing`, `notify_resolved`. Webhook-URL nur maskiert in Antworten |
 | PATCH | `/api/recipients/{id}` | admin | Aendern; Kanalwechsel nur mit neuer `address`; `is_active` statt Loeschen |
 | POST | `/api/recipients/{id}/test` | admin | Testnachricht senden. 502 mit verstaendlicher Meldung (ohne URL oder Token), wenn der Versand scheitert |
-| GET, POST | `/api/status-rules` | admin | Automatische Regeln: Bedingungen `min_age_days`, `max_trust`, `trust_labels`, `categories`, `affected`; `from_status` (`new`/`open`), `target_status` |
+| GET, POST | `/api/status-rules` | admin | Automatische Regeln: Bedingungen `min_age_amount` + `min_age_unit` (`days`, `weeks`, `months`, `years`) + `age_basis` (`first_known`, `report`), `max_trust`, `trust_labels`, `categories`, `affected`; `from_status` (`new`/`open`), `target_status`, `schedule` |
 | PATCH, DELETE | `/api/status-rules/{id}` | admin | Aendern (null leert eine Bedingung, mindestens eine bleibt) oder loeschen |
 | POST | `/api/status-rules/preview` | admin | Welche Meldungen eine (ungespeicherte) Regel jetzt aendern wuerde: `count`, `sample` |
 | POST | `/api/status-rules/run` | admin | Alle aktiven Regeln sofort anwenden |
-| POST | `/status-rules/run` | intern | Dasselbe fuer n8n (`X-API-Key`), Zeitplan `n8n/workflows/m4_status_rules.json` alle 15 Minuten |
+| POST | `/status-rules/run` | intern | Fuer n8n (`X-API-Key`, alle 15 Minuten, `n8n/workflows/m4_status_rules.json`): nur Regeln, deren Zeitplan faellig ist |
 
 Rollen sind gestuft: `viewer` < `analyst` < `admin`. Eine Route fuer `analyst` erlaubt also auch Admins.
 
@@ -110,7 +110,14 @@ Fehlermeldungen enthalten nie Webhook-URL oder Bot-Token. Testnachrichten enthal
 **Automatische Regeln:** Alle gesetzten Bedingungen muessen zutreffen. Standardmaessig nur fuer Meldungen mit Status
 `new`, damit Handarbeit nie ueberschrieben wird. Jede geaenderte Meldung bekommt eine Notiz mit dem Regelnamen,
 jeder Lauf einen Eintrag im Audit-Log (bis zu 100 IDs). Meldungen ohne Trust-Score treffen Bedingungen zur
-Glaubwuerdigkeit nicht.
+Glaubwuerdigkeit nicht. Das Alter wird kalendergenau gerechnet (Monate, Jahre), nie ab dem Abruf; Meldungen ohne
+bekanntes Datum trifft die Altersbedingung nicht. Bezugsdatum (`age_basis`):
+- `first_known` (Standard): seit wann der Sachverhalt bekannt ist, frühestes Datum aus der Sicht `m4.report_dates`:
+  Veroeffentlichung der Meldung, der CVE (NVD), Aufnahme in CISA KEV, fruehere Meldungen im selben M2-Cluster,
+  Beginn des Ereignisses laut M2. Die Herkunft (`first_known_source`) steht in der Vorschau und in der Detailansicht.
+  Hinweis: ist ein M2-Cluster zu grob (z. B. mehrere Patchdays in einem Cluster), wirkt eine Meldung aelter, als sie ist.
+- `report`: nur die Veroeffentlichung dieser Meldung.
+Zeitplan je Regel (`schedule`): `always` (bei jedem Lauf), `hourly`, `daily`, `weekly`, `monthly`.
 
 **Quellen:** `config` darf keine Zugangsdaten enthalten (Schluessel wie `password`, `token`, `api_key` -> 422),
 die gehoeren in die `.env`.
@@ -126,6 +133,7 @@ M3 wird ausschliesslich ueber die Views `m3.findings_current`, `m3.findings_hist
 | `recipient_groups` | Die drei festen Zielgruppen der Empfehlungstexte (`it_security`, `management`, `executive`) |
 | `recipients` | Empfaenger = ein Kanal mit eigener Regel: ab welcher Risikostufe, sofort/taeglich/woechentlich, Entwarnung |
 | `status_rules` | Automatische Regeln fuer den Bearbeitungsstatus von Meldungen |
+| `report_dates` (Sicht) | Seit wann der Sachverhalt einer Meldung bekannt ist (fruehestes Datum aus Meldung, CVE, KEV, Cluster, Ereignis) |
 | `notification_log` | Versandprotokoll (im Arbeitspaket `notifications`) |
 | `item_status` | Bearbeitungsstatus je Meldung bzw. Inventarfund (im Arbeitspaket `alert_status`) |
 | `audit_log` | Aenderungsprotokoll, nur anhaengen |
@@ -166,7 +174,7 @@ PowerShell:
 Get-Content -Raw db\init\m4_initial.sql | docker compose exec -T postgres psql -U argos -d argos -v ON_ERROR_STOP=1
 ```
 Ein Neustart von M4 ist nicht noetig, die naechste Anfrage prueft erneut und legt den Start-Admin an.
-Die Datei laeuft in einer Transaktion: bricht sie ab (z. B. weil Teile des Schemas schon existieren), wird nichts geaendert.
+Voraussetzung sind die Tabellen von M1 und M2 (`m4.report_dates` liest Cluster und Ereignisse von M2). Die Datei laeuft in einer Transaktion: bricht sie ab (z. B. weil Teile des Schemas schon existieren), wird nichts geaendert.
 Alternativ alles neu aufsetzen mit `docker compose down -v` (loescht **alle** Daten).
 
 ## Tests

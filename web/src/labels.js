@@ -68,6 +68,15 @@ export const CLAIM_TYPE = {
   patch_available: 'Patch verfügbar',
 }
 
+// Woher das Datum "erstmals bekannt" stammt (m4.report_dates)
+export const DATE_SOURCE = {
+  report: 'Veröffentlichung dieser Meldung',
+  cve: 'Veröffentlichung der CVE (NVD)',
+  kev: 'Aufnahme in CISA KEV (aktiv ausgenutzt)',
+  cluster: 'frühere Meldung zum selben Sachverhalt',
+  event: 'Beginn des Ereignisses laut KI-Analyse',
+}
+
 export const SOURCE_TYPE = {
   authority: 'Behörde',
   vendor: 'Hersteller',

@@ -20,11 +20,15 @@ BEGIN;
 
 CREATE SCHEMA IF NOT EXISTS m4;
 
--- Frueh abbrechen, wenn M1 fehlt.
+-- Frueh abbrechen, wenn M1 oder M2 fehlen.
 DO $$
 BEGIN
     IF to_regclass('public.raw_items') IS NULL OR to_regclass('public.sources') IS NULL THEN
         RAISE EXCEPTION 'M1 tables public.raw_items/public.sources do not exist. Run m1_initial.sql first.';
+    END IF;
+    -- m4.report_dates liest Cluster und Ereignisse von M2
+    IF to_regclass('m2.cluster_members') IS NULL OR to_regclass('m2.event_members') IS NULL THEN
+        RAISE EXCEPTION 'M2 tables m2.cluster_members/m2.event_members do not exist. Run m2_initial.sql first.';
     END IF;
 END $$;
 
@@ -251,18 +255,27 @@ CREATE TABLE m4.status_rules (
         CHECK (from_status IN ('new', 'open')),           -- open = new oder in_progress
     target_status  text        NOT NULL
         CHECK (target_status IN ('in_progress', 'done', 'irrelevant')),
-    min_age_days   integer     CHECK (min_age_days > 0),
+    -- Alter kalendergenau, Bezug: first_known = fruehestes belegtes Datum (m4.report_dates), report = nur diese Meldung
+    min_age_amount integer     CHECK (min_age_amount > 0),
+    min_age_unit   text        NOT NULL DEFAULT 'days'
+        CHECK (min_age_unit IN ('days', 'weeks', 'months', 'years')),
+    age_basis      text        NOT NULL DEFAULT 'first_known'
+        CHECK (age_basis IN ('first_known', 'report')),
     max_trust      numeric(3,2) CHECK (max_trust > 0 AND max_trust <= 1),   -- trust_score < max_trust
     trust_labels   text[]      CHECK (trust_labels <@ ARRAY['CONFIRMED', 'UNCONFIRMED', 'CONTRADICTORY']),
     categories     text[]      CHECK (categories <@ ARRAY['VULNERABILITY', 'ATTACK', 'OUTAGE', 'REGULATION', 'GEOPOLITICS', 'OTHER']),
     affected       boolean,                                -- true: nur mit offenen Treffern, false: nur ohne
+    -- Wie oft n8n die Regel anwendet (always = bei jedem Lauf, alle 15 Minuten)
+    schedule       text        NOT NULL DEFAULT 'daily'
+        CHECK (schedule IN ('always', 'hourly', 'daily', 'weekly', 'monthly')),
     last_run_at    timestamptz,
     last_run_count integer,
     created_by     bigint      REFERENCES m4.users (id) ON DELETE RESTRICT,
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now(),
     -- Eine Regel ohne Bedingung wuerde alle Meldungen treffen
-    CHECK (num_nonnulls(min_age_days, max_trust, trust_labels, categories, affected) >= 1)
+    CONSTRAINT status_rules_condition_check
+        CHECK (num_nonnulls(min_age_amount, max_trust, trust_labels, categories, affected) >= 1)
 );
 
 COMMENT ON TABLE m4.status_rules IS 'Automatische Bearbeitung von Meldungen (Bearbeitungsstatus in item_status). Alle gesetzten Bedingungen muessen zutreffen.';
@@ -270,6 +283,44 @@ COMMENT ON TABLE m4.status_rules IS 'Automatische Bearbeitung von Meldungen (Bea
 CREATE TRIGGER status_rules_touch_updated_at
     BEFORE UPDATE ON m4.status_rules
     FOR EACH ROW EXECUTE FUNCTION m4.touch_updated_at();
+
+-- ---------------------------------------------------------------- report_dates
+-- Seit wann ist der Sachverhalt einer Meldung bekannt? Fruehestes belegtes Datum aus: Veroeffentlichung der Meldung,
+-- CVE-Veroeffentlichung (NVD), Aufnahme in CISA KEV, fruehere Meldungen im selben M2-Cluster, Beginn des Ereignisses (M2).
+-- Ein Abrufzeitpunkt (fetched_at) zaehlt nie. Nur lesend auf M1 und M2, genutzt fuer Regeln und die Detailansicht.
+
+CREATE VIEW m4.report_dates AS
+SELECT r.id AS raw_item_id,
+       r.published_at,
+       c.cve_published_at,
+       c.kev_added_at,
+       cl.cluster_first_at,
+       ev.event_start_at,
+       d.first_known_at,
+       d.first_known_source
+  FROM public.raw_items r
+  LEFT JOIN LATERAL (
+        SELECT min(cf.published_at) AS cve_published_at, min(cf.kev_date_added)::timestamptz AS kev_added_at
+          FROM public.cve_facts cf WHERE cf.cve_id = ANY (r.cve_ids)) c ON true
+  LEFT JOIN LATERAL (
+        SELECT min(o.published_at) AS cluster_first_at
+          FROM m2.cluster_members me
+          JOIN m2.cluster_members om ON om.cluster_id = me.cluster_id
+          JOIN public.raw_items o    ON o.id = om.raw_item_id
+         WHERE me.raw_item_id = r.id) cl ON true
+  LEFT JOIN LATERAL (
+        SELECT min(e.occurred_start_at) AS event_start_at
+          FROM m2.event_members em JOIN m2.events e ON e.id = em.event_id
+         WHERE em.raw_item_id = r.id) ev ON true
+  LEFT JOIN LATERAL (
+        SELECT x.at AS first_known_at, x.src AS first_known_source
+          FROM (VALUES (r.published_at, 'report'), (c.cve_published_at, 'cve'), (c.kev_added_at, 'kev'),
+                       (cl.cluster_first_at, 'cluster'), (ev.event_start_at, 'event')) AS x (at, src)
+         WHERE x.at IS NOT NULL
+         ORDER BY x.at
+         LIMIT 1) d ON true;
+
+COMMENT ON VIEW m4.report_dates IS 'Fruehestes belegtes Datum je Meldung (first_known_at) mit Herkunft (first_known_source).';
 
 -- ---------------------------------------------------------------- audit_log
 -- Aenderungen an Quellen, Regeln, Empfaengern, Inventar, Benutzern sowie Anmeldungen. Nur anhaengen.

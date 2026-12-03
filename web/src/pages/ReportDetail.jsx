@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import StatusEditor from '../components/StatusEditor.jsx'
 import { Card, CategoryBadge, Empty, ErrorBox, Loading, RiskBadge, TrustBadge, useApi } from '../components/ui.jsx'
 import {
-  ACTION, CLAIM_TYPE, RELATION, SOURCE_TYPE, deadlineText, formatDate, formatPercent, label,
+  ACTION, CLAIM_TYPE, DATE_SOURCE, RELATION, SOURCE_TYPE, deadlineText, formatDate, formatPercent, label,
 } from '../labels.js'
 
 const TRUST_PARTS = [
@@ -101,6 +101,12 @@ export default function ReportDetail() {
           {formatDate(r.published_at || r.fetched_at)} ·{' '}
           <a href={r.url} target="_blank" rel="noreferrer noopener">Originalmeldung öffnen ↗</a>
         </p>
+        {r.dates?.first_known_at && r.dates.first_known_source !== 'report' && (
+          <p className="small">
+            <strong>Erstmals bekannt seit {formatDate(r.dates.first_known_at, false)}</strong>
+            <span className="muted"> · {label(DATE_SOURCE, r.dates.first_known_source)}</span>
+          </p>
+        )}
       </header>
 
       {contradictions.length > 0 && (

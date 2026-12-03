@@ -196,6 +196,8 @@ def test_detail(client, viewer, data):
     assert finding["recommendations"]["it_security"] == "TestOS sofort aktualisieren."
     assert finding["evidence"][0]["claim_key"] == "kev_listed"
     assert d["status"]["status"] == "new"
+    # Ohne aeltere Quelle ist die Meldung selbst das frueheste Datum
+    assert d["dates"]["first_known_source"] == "report" and d["dates"]["first_known_at"] == d["dates"]["published_at"]
 
 
 def test_detail_unknown(client, viewer):
