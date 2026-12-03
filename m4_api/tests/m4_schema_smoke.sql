@@ -5,7 +5,7 @@
 BEGIN;
 DO $$
 DECLARE
-    s bigint; r1 bigint; u1 bigint; g1 bigint; rc1 bigint; rule1 bigint; a1 bigint; n int;
+    s bigint; r1 bigint; u1 bigint; g1 bigint; rc1 bigint; a1 bigint; n int;
 BEGIN
     INSERT INTO public.sources(name,url,connector,source_type)
       VALUES ('m4 test','https://example.invalid','rss','authority') RETURNING id INTO s;
@@ -16,8 +16,6 @@ BEGIN
     -- Startdaten vorhanden
     SELECT count(*) INTO n FROM m4.recipient_groups;
     IF n <> 3 THEN RAISE EXCEPTION 'expected 3 recipient groups, got %', n; END IF;
-    SELECT count(*) INTO n FROM m4.notification_rules;
-    IF n <> 4 THEN RAISE EXCEPTION 'expected 4 default rules, got %', n; END IF;
 
     -- users: Benutzername ohne Ruecksicht auf Gross-/Kleinschreibung eindeutig
     INSERT INTO m4.users(username,password_hash,role) VALUES ('Analyst1','$argon2id$test','analyst') RETURNING id INTO u1;
@@ -32,24 +30,42 @@ BEGIN
     EXCEPTION WHEN check_violation THEN NULL;
     END;
 
-    -- recipients: mindestens ein Kanal, Webhook nur https
+    -- recipients: genau ein Kanal mit passender Adresse, Webhook nur https, eigene Regel
     SELECT id INTO g1 FROM m4.recipient_groups WHERE audience = 'it_security';
-    INSERT INTO m4.recipients(group_id,name,email) VALUES (g1,'SOC','soc@example.invalid') RETURNING id INTO rc1;
+    INSERT INTO m4.recipients(group_id,name,channel,email,min_risk_level)
+      VALUES (g1,'SOC','email','soc@example.invalid','medium') RETURNING id INTO rc1;
+    SELECT count(*) INTO n FROM m4.recipients WHERE id = rc1 AND timing = 'immediate' AND NOT notify_resolved;
+    IF n <> 1 THEN RAISE EXCEPTION 'recipient defaults missing'; END IF;
     BEGIN
-        INSERT INTO m4.recipients(group_id,name) VALUES (g1,'ohne Kanal');
-        RAISE EXCEPTION 'recipient without channel accepted';
+        INSERT INTO m4.recipients(group_id,name,channel) VALUES (g1,'ohne Adresse','email');
+        RAISE EXCEPTION 'recipient without address accepted';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
     BEGIN
-        INSERT INTO m4.recipients(group_id,name,webhook_url) VALUES (g1,'http','http://example.invalid/hook');
+        INSERT INTO m4.recipients(group_id,name,channel,email) VALUES (g1,'falscher Kanal','telegram','x@example.invalid');
+        RAISE EXCEPTION 'address not matching channel accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO m4.recipients(group_id,name,channel,email,telegram_chat_id)
+          VALUES (g1,'zwei Adressen','email','x@example.invalid','-100123');
+        RAISE EXCEPTION 'two addresses accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO m4.recipients(group_id,name,channel,webhook_url) VALUES (g1,'http','webhook','http://example.invalid/hook');
         RAISE EXCEPTION 'non-https webhook accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO m4.recipients(group_id,name,channel,email,min_risk_level) VALUES (g1,'x','email','y@example.invalid','egal');
+        RAISE EXCEPTION 'invalid min_risk_level accepted';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
 
     -- notification_log: risk_rank wird berechnet, Doppelversand je Bewertung verhindert
-    SELECT id INTO rule1 FROM m4.notification_rules WHERE risk_level = 'high' AND group_id = g1;
-    INSERT INTO m4.notification_log(match_id,risk_assessment_id,raw_item_id,risk_level,rule_id,recipient_id,channel)
-      VALUES (900001,800001,r1,'high',rule1,rc1,'email');
+    INSERT INTO m4.notification_log(match_id,risk_assessment_id,raw_item_id,risk_level,recipient_id,channel)
+      VALUES (900001,800001,r1,'high',rc1,'email');
     SELECT risk_rank INTO n FROM m4.notification_log WHERE risk_assessment_id = 800001;
     IF n <> 4 THEN RAISE EXCEPTION 'risk_rank for high should be 4, got %', n; END IF;
     BEGIN

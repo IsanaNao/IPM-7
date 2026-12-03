@@ -31,6 +31,8 @@ STATUS_JOIN = """
   LEFT JOIN m4.item_status sr ON sr.raw_item_id = f.raw_item_id
 """
 STATUS_EXPR = "coalesce(sm.status, sr.status, 'new')"
+# "Zu erledigen": noch nicht als erledigt oder nicht relevant markiert. Grundlage der Kennzahlen auf der Startseite.
+TODO_EXPR = f"{STATUS_EXPR} IN ('new', 'in_progress')"
 
 ORDER = {
     "risk": "f.risk_score DESC, f.deadline_at ASC NULLS LAST",
@@ -45,7 +47,8 @@ def list_findings(
     min_risk: RiskLevel | None = None,
     asset_id: int | None = None,
     origin: Literal["report", "inventory"] | None = Query(default=None, description="Treffer zu Meldung oder Inventarfund"),
-    status: ItemStatus | None = None,
+    status: ItemStatus | Literal["todo"] | None = Query(
+        default=None, description="Bearbeitungsstatus; todo = neu oder in Bearbeitung"),
     overdue: bool = Query(default=False, description="Nur Treffer mit abgelaufener Frist"),
     sort: Literal["risk", "deadline", "newest"] = "risk",
     limit: int = Query(default=50, ge=1, le=200),
@@ -70,7 +73,9 @@ def list_findings(
         where.append("f.raw_item_id IS NOT NULL")
     elif origin == "inventory":
         where.append("f.raw_item_id IS NULL")
-    if status:
+    if status == "todo":
+        where.append(TODO_EXPR)
+    elif status:
         where.append(f"{STATUS_EXPR} = %(status)s")
         params["status"] = status
     if overdue:
@@ -93,7 +98,8 @@ def list_findings(
 @router.get("/findings/{match_id}")
 def get_finding(match_id: int, _: dict = Depends(current_user), conn: psycopg.Connection = Depends(get_conn)) -> dict:
     row = conn.execute(
-        f"""SELECT f.*, {STATUS_EXPR} AS work_status, coalesce(sm.note, sr.note) AS work_note
+        f"""SELECT f.*, {STATUS_EXPR} AS work_status, coalesce(sm.note, sr.note) AS work_note,
+                   coalesce(f.cve_id, 'raw:' || f.raw_item_id) AS match_key
               FROM m3.findings_history f {STATUS_JOIN}
              WHERE f.match_id = %s""",
         (match_id,),
@@ -141,21 +147,34 @@ def list_assets(_: dict = Depends(current_user), conn: psycopg.Connection = Depe
 
 @router.get("/dashboard")
 def dashboard(_: dict = Depends(current_user), conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    # Gezaehlt wird nur, was noch zu erledigen ist: als erledigt oder nicht relevant markierte Treffer fallen
+    # heraus, sonst koennten die Zahlen nur steigen und neue Treffer gingen darin unter.
     by_level = {level: 0 for level in RISK_LEVELS}
-    for row in conn.execute("SELECT risk_level, count(*) AS n FROM m3.findings_current GROUP BY risk_level"):
+    for row in conn.execute(f"""SELECT f.risk_level, count(*) AS n FROM m3.findings_current f {STATUS_JOIN}
+                                 WHERE {TODO_EXPR} GROUP BY f.risk_level"""):
         by_level[row["risk_level"]] = row["n"]
 
     findings = conn.execute(
-        """SELECT count(*) FILTER (WHERE deadline_at < now())                         AS overdue,
-                  count(DISTINCT asset_id)                                           AS affected_assets,
-                  count(*) FILTER (WHERE raw_item_id IS NULL)                        AS inventory_findings
-             FROM m3.findings_current""").fetchone()
+        f"""SELECT count(*) FILTER (WHERE {TODO_EXPR} AND f.deadline_at < now())        AS overdue,
+                   count(DISTINCT f.asset_id) FILTER (WHERE {TODO_EXPR})               AS affected_assets,
+                   count(*) FILTER (WHERE {TODO_EXPR} AND f.raw_item_id IS NULL)       AS inventory_findings,
+                   count(*) FILTER (WHERE NOT {TODO_EXPR})                             AS hidden_done
+              FROM m3.findings_current f {STATUS_JOIN}""").fetchone()
     reports = conn.execute(
         """SELECT count(*) FILTER (WHERE coalesce(r.published_at, r.fetched_at) > now() - interval '24 hours') AS last_24h,
                   count(*) FILTER (WHERE coalesce(r.published_at, r.fetched_at) > now() - interval '7 days')   AS last_7d,
                   count(*) FILTER (WHERE ts.trust_label = 'CONTRADICTORY'
-                                     AND coalesce(r.published_at, r.fetched_at) > now() - interval '7 days') AS contradictory_7d
-             FROM public.raw_items r LEFT JOIN m2.trust_scores ts ON ts.raw_item_id = r.id""").fetchone()
+                                     AND coalesce(r.published_at, r.fetched_at) > now() - interval '7 days') AS contradictory_7d,
+                  -- Fortschritt der Pipeline: uebersetzt (M1), analysiert (M2), fehlgeschlagen (M2)
+                  count(*)                                                               AS total,
+                  count(*) FILTER (WHERE r.translation_status = 'pending')               AS translation_pending,
+                  count(sm.raw_item_id)                                                  AS analyzed,
+                  count(*) FILTER (WHERE sm.raw_item_id IS NULL AND pf.raw_item_id IS NOT NULL) AS analysis_failed,
+                  max(sm.analyzed_at)                                                    AS last_analyzed_at
+             FROM public.raw_items r
+             LEFT JOIN m2.trust_scores ts ON ts.raw_item_id = r.id
+             LEFT JOIN m2.summaries sm    ON sm.raw_item_id = r.id
+             LEFT JOIN (SELECT DISTINCT raw_item_id FROM m2.processing_failures) pf ON pf.raw_item_id = r.id""").fetchone()
     sources = conn.execute(
         """SELECT count(*) FILTER (WHERE s.status = 'active')                         AS active,
                   count(*) FILTER (WHERE s.status = 'active' AND fr.status = 'failed') AS failing
@@ -165,7 +184,7 @@ def dashboard(_: dict = Depends(current_user), conn: psycopg.Connection = Depend
     top = conn.execute(
         f"""SELECT {LIST_COLUMNS}, {STATUS_EXPR} AS work_status
               FROM m3.findings_current f {STATUS_JOIN}
-             WHERE {STATUS_EXPR} NOT IN ('done', 'irrelevant')
+             WHERE {TODO_EXPR}
              ORDER BY f.risk_score DESC, f.deadline_at ASC NULLS LAST
              LIMIT 8""").fetchall()
     return {"findings_by_level": by_level, "findings": findings, "reports": reports, "sources": sources,

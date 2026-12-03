@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
+import AnalysisProgress from '../components/AnalysisProgress.jsx'
 import {
   CategoryBadge, Empty, ErrorBox, Loading, Pagination, RiskBadge, StatusBadge, TrustBadge, useApi, useUrlFilters,
 } from '../components/ui.jsx'
@@ -31,6 +32,7 @@ export default function Reports() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [filters, setFilters] = useUrlFilters(searchParams, setSearchParams, { sort: 'newest' })
   const { data, error, loading } = useApi('/api/reports', { ...filters, limit: LIMIT })
+  const { data: progress } = useApi('/api/reports/progress')
   const minRiskOptions = Object.fromEntries(RISK_LEVELS.map((l) => [l, `ab ${RISK[l]}`]))
 
   return (
@@ -38,6 +40,7 @@ export default function Reports() {
       <header className="page-header">
         <h1>Meldungen</h1>
         <p className="muted">Alle gesammelten Meldungen mit KI-Analyse, Glaubwürdigkeit und Bezug zum eigenen Inventar.</p>
+        <AnalysisProgress progress={progress} compact />
       </header>
 
       <div className="toolbar">
@@ -45,6 +48,8 @@ export default function Reports() {
         <Select value={filters.min_risk} onChange={(v) => setFilters({ min_risk: v })} options={minRiskOptions} placeholder="Alle Risiken" />
         <Select value={filters.affected} onChange={(v) => setFilters({ affected: v })}
                 options={{ true: 'Betrifft uns', false: 'Betrifft uns nicht' }} placeholder="Alle Meldungen" />
+        <Select value={filters.analyzed} onChange={(v) => setFilters({ analyzed: v })}
+                options={{ true: 'Nur analysierte', false: 'Noch nicht analysiert' }} placeholder="Analysiert und wartend" />
         <Select value={filters.category} onChange={(v) => setFilters({ category: v })} options={CATEGORY} placeholder="Alle Kategorien" />
         <Select value={filters.trust_label} onChange={(v) => setFilters({ trust_label: v })} options={TRUST} placeholder="Jede Glaubwürdigkeit" />
         <Select value={filters.status} onChange={(v) => setFilters({ status: v })} options={STATUS} placeholder="Jeder Status" />

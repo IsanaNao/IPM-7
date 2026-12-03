@@ -40,7 +40,19 @@ export function StatusBadge({ status }) {
 export function ErrorBox({ error }) {
   if (!error) return null
   const hint = error.status === 503 ? ' Die Datenbank ist noch nicht bereit.' : ''
-  return <div className="alert alert-error" role="alert">{error.message}{hint}</div>
+  return (
+    <div className="alert alert-error" role="alert">
+      {error.message}{hint}
+      {error.errors?.length > 0 && (
+        <ul className="error-list">
+          {error.errors.slice(0, 20).map((e, i) => (
+            <li key={i}>{e.row !== undefined && `Zeile ${e.row}`}{e.field && `, ${e.field}`}: {e.message}</li>
+          ))}
+          {error.errors.length > 20 && <li>… und {error.errors.length - 20} weitere</li>}
+        </ul>
+      )}
+    </div>
+  )
 }
 
 export function Loading() {

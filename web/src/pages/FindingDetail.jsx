@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import FalsePositive from '../components/FalsePositive.jsx'
 import StatusEditor from '../components/StatusEditor.jsx'
 import { Card, Empty, ErrorBox, Loading, RiskBadge, StatusBadge, TrustBadge, useApi } from '../components/ui.jsx'
 import {
@@ -150,6 +151,7 @@ export default function FindingDetail() {
               <StatusEditor path={`/api/findings/${f.match_id}/status`}
                             current={{ status: f.work_status, note: f.work_note }} onSaved={reload} />
             )}
+            <FalsePositive finding={f} onChanged={reload} />
           </Card>
 
           <Card title="Betroffenes System">

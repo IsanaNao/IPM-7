@@ -43,6 +43,14 @@ export function AuthProvider({ children }) {
       body: { current_password: currentPassword, new_password: newPassword },
     })
     setToken(result.access_token)
+    setUser(result.user)
+  }, [])
+
+  // Erste Anmeldung mit Startpasswort: eigenes Passwort und ggf. eigener Benutzername
+  const completeSetup = useCallback(async (username, newPassword) => {
+    const result = await api('/api/auth/setup', { method: 'POST', body: { username: username || null, new_password: newPassword } })
+    setToken(result.access_token)
+    setUser(result.user)
   }, [])
 
   const value = useMemo(
@@ -52,9 +60,12 @@ export function AuthProvider({ children }) {
       login,
       logout,
       changePassword,
+      completeSetup,
+      // Solange ein Startpasswort gilt, sperrt M4 alles ausser der Einrichtung
+      needsSetup: Boolean(user && (user.must_change_password || user.must_change_username)),
       can: (role) => Boolean(user) && ROLE_RANK[user.role] >= ROLE_RANK[role],
     }),
-    [user, loading, login, logout, changePassword],
+    [user, loading, login, logout, changePassword, completeSetup],
   )
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

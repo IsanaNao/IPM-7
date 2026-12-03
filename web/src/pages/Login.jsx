@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../auth.jsx'
+import ThemeToggle from '../components/ThemeToggle.jsx'
 import { ErrorBox } from '../components/ui.jsx'
+import Logo from '../components/Logo.jsx'
 
 export default function Login() {
   const { user, login } = useAuth()
@@ -31,9 +33,10 @@ export default function Login() {
 
   return (
     <div className="login-page">
+      <div className="corner"><ThemeToggle /></div>
       <form className="login-card" onSubmit={submit}>
         <div className="brand brand-large">
-          <span className="brand-mark" aria-hidden="true" />
+          <Logo size={40} />
           Argos AI
         </div>
         <p className="muted">Lagebild zu Sicherheitsmeldungen für das eigene Unternehmen</p>

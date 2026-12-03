@@ -32,6 +32,7 @@ export default function Findings() {
         </select>
         <select value={filters.status || ''} onChange={(e) => setFilters({ status: e.target.value })} aria-label="Status">
           <option value="">Jeder Status</option>
+          <option value="todo">Zu erledigen (neu oder in Bearbeitung)</option>
           {Object.entries(STATUS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
         </select>
         <label className="check">

@@ -58,9 +58,14 @@ def admin_token(client):
 
 
 def make_user(client, admin_token, username, role, password="viewer-password-123"):
+    """Legt den Benutzer mit Startpasswort an und schliesst die erste Anmeldung ab (eigenes Passwort = password)."""
     r = client.post("/api/users", headers=auth(admin_token),
-                    json={"username": username, "password": password, "role": role})
+                    json={"username": username, "password": password + "-start", "role": role})
     assert r.status_code == 201, r.text
+    assert r.json()["must_change_password"] is True
+    start = login(client, username, password + "-start").json()["access_token"]
+    done = client.post("/api/auth/setup", headers=auth(start), json={"new_password": password})
+    assert done.status_code == 200, done.text
     return r.json()
 
 
@@ -241,3 +246,69 @@ def test_audit_log_never_contains_secrets(db):
     rows = db.execute("SELECT details::text AS d FROM m4.audit_log").fetchall()
     for row in rows:
         assert "password-" not in row["d"] and "$argon2" not in row["d"]
+
+
+# ---------------------------------------------------------------- Erste Anmeldung mit Startpasswort
+
+def test_admin_created_user_must_change_password(client, admin_token):
+    r = client.post("/api/users", headers=auth(admin_token),
+                    json={"username": "neuling", "password": "startpasswort-123", "role": "viewer"})
+    assert r.status_code == 201
+    token = login(client, "neuling", "startpasswort-123").json()
+    assert token["user"]["must_change_password"] is True and token["user"]["must_change_username"] is False
+    h = auth(token["access_token"])
+    # Bis zur Aenderung ist alles ausser /api/auth/* gesperrt
+    r = client.get("/api/sources", headers=h)
+    assert r.status_code == 403 and "aendern" in r.json()["detail"]
+    assert client.get("/api/auth/me", headers=h).json()["must_change_password"] is True
+    # Startpasswort darf nicht wiederverwendet werden
+    assert client.post("/api/auth/setup", headers=h, json={"new_password": "startpasswort-123"}).status_code == 400
+    r = client.post("/api/auth/setup", headers=h, json={"new_password": "mein-eigenes-pw-1", "username": "ignoriert"})
+    assert r.status_code == 200 and r.json()["user"]["username"] == "neuling"   # Name nur beim Start-Admin aenderbar
+    new = auth(r.json()["access_token"])
+    assert client.get("/api/sources", headers=new).status_code == 200
+    assert client.get("/api/sources", headers=h).status_code == 401              # altes Token ungueltig
+    assert client.post("/api/auth/setup", headers=new, json={"new_password": "noch-ein-pw-123"}).status_code == 409
+
+
+def test_admin_reset_requires_change(client, admin_token, db):
+    user = make_user(client, admin_token, "resetme", "viewer")
+    client.patch(f"/api/users/{user['id']}", headers=auth(admin_token), json={"password": "vom-admin-gesetzt-1"})
+    token = login(client, "resetme", "vom-admin-gesetzt-1").json()
+    assert token["user"]["must_change_password"] is True
+    # Auch der normale Passwortwechsel beendet die Pflicht
+    r = client.post("/api/auth/password", headers=auth(token["access_token"]),
+                    json={"current_password": "vom-admin-gesetzt-1", "new_password": "wieder-eigenes-pw-1"})
+    assert r.status_code == 200 and r.json()["user"]["must_change_password"] is False
+
+
+def test_generated_start_admin_must_choose_name_and_password(client, db, monkeypatch, caplog):
+    from app import config
+    from app import db as appdb
+    from app.main import ensure_admin
+    active_admins = [r["id"] for r in db.execute("SELECT id FROM m4.users WHERE role = 'admin' AND is_active").fetchall()]
+    db.execute("UPDATE m4.users SET is_active = false WHERE id = ANY(%s)", (active_admins,))
+    try:
+        monkeypatch.setattr(config, "ADMIN_USERNAME", "startadmin")
+        monkeypatch.setattr(config, "ADMIN_PASSWORD", "")
+        with caplog.at_level("WARNING", logger="m4"), appdb.connect() as conn:
+            ensure_admin(conn)
+        password = caplog.text.split("Startpasswort fuer 'startadmin': ")[1].split()[0]
+
+        token = login(client, "startadmin", password).json()
+        assert token["user"]["must_change_username"] is True and token["user"]["must_change_password"] is True
+        h = auth(token["access_token"])
+        assert client.get("/api/users", headers=h).status_code == 403
+        r = client.post("/api/auth/setup", headers=h, json={"new_password": "admin-eigenes-pw-1"})
+        assert r.status_code == 422                                              # Benutzername fehlt
+        r = client.post("/api/auth/setup", headers=h, json={"new_password": "admin-eigenes-pw-1", "username": "ADMIN"})
+        assert r.status_code == 409                                              # vergeben (inaktiver admin)
+        r = client.post("/api/auth/setup", headers=h, json={"new_password": "admin-eigenes-pw-1", "username": "jan.admin"})
+        assert r.status_code == 200 and r.json()["user"]["username"] == "jan.admin"
+        assert client.get("/api/users", headers=auth(r.json()["access_token"])).status_code == 200
+        assert login(client, "jan.admin", "admin-eigenes-pw-1").status_code == 200
+        entry = last_audit(db, "password_change")
+        assert entry["details"]["username"] == {"old": "startadmin", "new": "jan.admin"}
+        assert "admin-eigenes-pw" not in str(entry["details"])
+    finally:
+        db.execute("UPDATE m4.users SET is_active = true WHERE id = ANY(%s)", (active_admins,))

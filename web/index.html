@@ -4,7 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Argos AI</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%231d4ed8'/><circle cx='16' cy='16' r='5' fill='white'/></svg>" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      // Gespeicherte Wahl hell/dunkel vor dem ersten Zeichnen setzen (siehe src/components/ThemeToggle.jsx)
+      try { var t = localStorage.getItem('argos.theme'); if (t) document.documentElement.dataset.theme = t } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,5 +1,8 @@
+import { useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Empty, ErrorBox, Loading, RiskBadge, useApi } from '../components/ui.jsx'
+import { api } from '../api.js'
+import { useAuth } from '../auth.jsx'
+import { Card, Empty, ErrorBox, Loading, RiskBadge, useApi } from '../components/ui.jsx'
 import { formatDate } from '../labels.js'
 
 const ASSET_TYPE = {
@@ -8,9 +11,120 @@ const ASSET_TYPE = {
   network_device: 'Netzwerkgerät', other: 'Sonstiges',
 }
 
+// Zaehler aus den Antworten von M3 (Inventar- und SBOM-Import)
+const RESULT_LABELS = {
+  assets_created: 'Systeme neu', assets_updated: 'Systeme geändert', assets_deactivated: 'Systeme deaktiviert',
+  components_created: 'Software neu', components_updated: 'Software geändert', components_deactivated: 'Software deaktiviert',
+  packages: 'Pakete in der SBOM', packages_matchable: 'davon abgleichbar', os_packages_not_matched: 'Betriebssystempakete (nicht abgeglichen)',
+}
+
+function ImportResult({ result }) {
+  if (!result) return null
+  const counts = Object.entries(RESULT_LABELS).filter(([key]) => result[key] !== undefined)
+  return (
+    <div className="alert alert-ok">
+      {result.unchanged ? 'Diese SBOM wurde schon importiert, es hat sich nichts geändert.' : 'Import abgeschlossen.'}
+      <div className="result-grid">
+        {counts.map(([key, text]) => <span key={key}><strong>{result[key]}</strong> {text}</span>)}
+      </div>
+      {result.warnings?.length > 0 && (
+        <>
+          <div className="small"><strong>Hinweise zur Schreibweise</strong> (Software wird sonst evtl. nicht erkannt):</div>
+          <ul className="small">{result.warnings.map((w, i) => <li key={i}>{w.asset_key && `${w.asset_key}: `}{w.message}</li>)}</ul>
+        </>
+      )}
+    </div>
+  )
+}
+
+function UploadForm({ title, accept, hint, path, params, children, onDone }) {
+  const input = useRef(null)
+  const [file, setFile] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const [result, setResult] = useState(null)
+
+  async function submit(event) {
+    event.preventDefault()
+    if (!file) return
+    setBusy(true)
+    setError(null)
+    setResult(null)
+    const form = new FormData()
+    form.append('file', file)
+    try {
+      setResult(await api(path, { method: 'POST', body: form, params }))
+      setFile(null)
+      input.current.value = ''
+      onDone()
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="upload">
+      <h3>{title}</h3>
+      <p className="muted small">{hint}</p>
+      <div className="form-inline">
+        {children}
+        <input ref={input} type="file" accept={accept} onChange={(e) => setFile(e.target.files[0] || null)} />
+        <button className="btn btn-primary" disabled={!file || busy}>{busy ? 'Wird importiert …' : 'Importieren'}</button>
+      </div>
+      <ErrorBox error={error} />
+      <ImportResult result={result} />
+    </form>
+  )
+}
+
+function Suppressions() {
+  const { data, error, loading, reload } = useApi('/api/suppressions')
+  const [actionError, setActionError] = useState(null)
+
+  async function lift(s) {
+    if (!window.confirm(`Markierung für ${s.match_key} auf ${s.asset_key} aufheben? Der nächste Lauf gleicht wieder ab.`)) return
+    setActionError(null)
+    try {
+      await api(`/api/suppressions/${s.id}`, { method: 'DELETE' })
+      reload()
+    } catch (err) {
+      setActionError(err)
+    }
+  }
+
+  return (
+    <Card title="Als Fehlalarm markiert">
+      <ErrorBox error={error || actionError} />
+      {loading && !data && <Loading />}
+      {data && (data.length === 0 ? <Empty>Keine Markierungen.</Empty> : (
+        <table className="table">
+          <thead><tr><th>Schwachstelle</th><th>System / Software</th><th>Begründung</th><th>Von</th><th /></tr></thead>
+          <tbody>
+            {data.map((s) => (
+              <tr key={s.id}>
+                <td>{s.match_key}</td>
+                <td>{s.asset_key}<div className="muted small">{s.component_name}</div></td>
+                <td>{s.reason}</td>
+                <td>{s.created_by}<div className="muted small">{formatDate(s.created_at)}</div></td>
+                <td className="actions"><button className="btn btn-small" onClick={() => lift(s)}>Aufheben</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+    </Card>
+  )
+}
+
 export default function Assets() {
-  const { data, error, loading } = useApi('/api/assets')
+  const { can } = useAuth()
+  const { data, error, loading, reload } = useApi('/api/assets')
+  const [sbomAsset, setSbomAsset] = useState('')
+  const [imageRef, setImageRef] = useState('')
   if (loading && !data) return <Loading />
+  const activeAssets = (data || []).filter((a) => a.is_active)
 
   return (
     <>
@@ -19,6 +133,27 @@ export default function Assets() {
         <p className="muted">Systeme des Unternehmens, mit denen jede Meldung abgeglichen wird. Die Daten verlassen das System nie.</p>
       </header>
       <ErrorBox error={error} />
+
+      {can('admin') && (
+        <Card title="Inventar aktualisieren">
+          <UploadForm title="Inventar als CSV" accept=".csv,text/csv" path="/api/inventory/assets" onDone={reload}
+                      hint={<>Eine Zeile je Software auf einem System. Die Datei ist ein vollständiger Stand: Systeme und Software,
+                        die fehlen, werden deaktiviert. Spalten und Beispiel: <code>m3_risk/README.md</code>, Abschnitt 6.</>} />
+          <UploadForm title="SBOM eines Container-Images" accept=".json,application/json" path="/api/inventory/sbom"
+                      params={{ asset_key: sbomAsset, image_ref: imageRef }} onDone={reload}
+                      hint={<>CycloneDX-JSON, z. B. erzeugt mit <code>syft &lt;image&gt; -o cyclonedx-json</code>. So erkennt Argos auch
+                        Lücken in Bibliotheken, die im Image stecken.</>}>
+            {/* Eine SBOM gehoert immer zu einem bestehenden System aus dem CSV-Import */}
+            <select value={sbomAsset} onChange={(e) => setSbomAsset(e.target.value)} required aria-label="System"
+                    disabled={activeAssets.length === 0}>
+              <option value="">{activeAssets.length === 0 ? 'Zuerst Inventar als CSV importieren' : 'System wählen …'}</option>
+              {activeAssets.map((a) => <option key={a.asset_id} value={a.asset_key}>{a.name} ({a.asset_key})</option>)}
+            </select>
+            <input placeholder="Image, z. B. n8nio/n8n:1.70.0 (optional)" value={imageRef} onChange={(e) => setImageRef(e.target.value)} />
+          </UploadForm>
+        </Card>
+      )}
+
       {data && (data.length === 0 ? (
         <Empty>Noch kein Inventar importiert.</Empty>
       ) : (
@@ -51,9 +186,10 @@ export default function Assets() {
               ))}
             </tbody>
           </table>
-          <p className="muted small">Stand der Daten: {formatDate(data.reduce((m, a) => (a.updated_at > m ? a.updated_at : m), ''))}</p>
         </div>
       ))}
+
+      {can('analyst') && <div className="spacer"><Suppressions /></div>}
     </>
   )
 }

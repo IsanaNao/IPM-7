@@ -1,5 +1,5 @@
 -- Argos AI / M4 Zentrale API und Benachrichtigung: initiales Schema
--- Eigene Tabellen von M4 (Schema m4): users, recipient_groups, recipients, notification_rules,
+-- Eigene Tabellen von M4 (Schema m4): users, recipient_groups, recipients, status_rules,
 -- notification_log, item_status, audit_log.
 -- Die Tabelle public.sources gehoert zwar M4 (nur die API schreibt), liegt aber in m1_initial.sql,
 -- weil raw_items darauf verweist.
@@ -76,6 +76,8 @@ CREATE TABLE m4.users (
     is_active          boolean     NOT NULL DEFAULT true,
     token_version      integer     NOT NULL DEFAULT 0 CHECK (token_version >= 0),
     failed_login_count smallint    NOT NULL DEFAULT 0 CHECK (failed_login_count >= 0),
+    must_change_password boolean   NOT NULL DEFAULT false,
+    must_change_username boolean   NOT NULL DEFAULT false,
     locked_until       timestamptz,
     last_login_at      timestamptz,
     created_at         timestamptz NOT NULL DEFAULT now(),
@@ -85,6 +87,8 @@ CREATE TABLE m4.users (
 COMMENT ON TABLE m4.users IS 'Benutzer der Weboberflaeche. Werden nie geloescht, nur deaktiviert (Audit-Log verweist darauf).';
 COMMENT ON COLUMN m4.users.password_hash IS 'Nur gehasht (argon2 oder bcrypt), niemals Klartext.';
 COMMENT ON COLUMN m4.users.token_version IS 'Steht im JWT. Erhoehen bei Passwortwechsel, Rollenwechsel oder Deaktivierung: alte Tokens werden ungueltig.';
+COMMENT ON COLUMN m4.users.must_change_password IS 'Startpasswort (Zufall oder vom Admin vergeben): bis zur Aenderung sind alle anderen Endpunkte gesperrt.';
+COMMENT ON COLUMN m4.users.must_change_username IS 'Nur beim automatisch angelegten Start-Admin: eigener Benutzername bei der ersten Anmeldung.';
 COMMENT ON COLUMN m4.users.locked_until IS 'Nach zu vielen Fehlversuchen kurz gesperrt (Brute-Force-Schutz).';
 
 CREATE UNIQUE INDEX users_username_lower_idx ON m4.users (lower(username));
@@ -117,6 +121,8 @@ CREATE TABLE m4.recipients (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     group_id         bigint      NOT NULL REFERENCES m4.recipient_groups (id) ON DELETE RESTRICT,
     name             text        NOT NULL CHECK (name <> ''),
+    channel          text        NOT NULL
+        CONSTRAINT recipients_channel_check CHECK (channel IN ('email', 'telegram', 'webhook')),
     email            text
         CHECK (email ~ '^[^@\s]+@[^@\s]+$'),
     telegram_chat_id text,
@@ -124,52 +130,33 @@ CREATE TABLE m4.recipients (
         CHECK (webhook_url ~ '^https://'),
     webhook_format   text        NOT NULL DEFAULT 'generic'
         CHECK (webhook_format IN ('teams', 'discord', 'slack', 'mattermost', 'generic')),
+    -- Wovon der Empfaenger erfaehrt (bisher eigene Tabelle notification_rules)
+    min_risk_level   text        NOT NULL DEFAULT 'high'
+        CONSTRAINT recipients_min_risk_level_check CHECK (min_risk_level IN ('critical', 'high', 'medium', 'low', 'info')),
+    timing           text        NOT NULL DEFAULT 'immediate'
+        CONSTRAINT recipients_timing_check CHECK (timing IN ('immediate', 'daily', 'weekly')),
+    notify_resolved  boolean     NOT NULL DEFAULT false,
     is_active        boolean     NOT NULL DEFAULT true,
     created_at       timestamptz NOT NULL DEFAULT now(),
     updated_at       timestamptz NOT NULL DEFAULT now(),
-    CHECK (email IS NOT NULL OR telegram_chat_id IS NOT NULL OR webhook_url IS NOT NULL)
+    -- Genau eine Adresse, passend zum Kanal
+    CONSTRAINT recipients_channel_address CHECK (
+        num_nonnulls(email, telegram_chat_id, webhook_url) = 1
+        AND (channel <> 'email' OR email IS NOT NULL)
+        AND (channel <> 'telegram' OR telegram_chat_id IS NOT NULL)
+        AND (channel <> 'webhook' OR webhook_url IS NOT NULL))
 );
 
-COMMENT ON TABLE m4.recipients IS 'Empfaenger je Gruppe. Deaktivieren statt loeschen, notification_log verweist darauf. Bei Webhooks ist ein Empfaenger ein Kanal.';
+COMMENT ON TABLE m4.recipients IS 'Ein Empfaenger = ein Kanal mit eigener Einstellung (ab welcher Stufe, wie oft, Entwarnung). Die Gruppe bestimmt nur die Zielgruppe des Textes. Deaktivieren statt loeschen, notification_log verweist darauf.';
 COMMENT ON COLUMN m4.recipients.webhook_url IS 'Geheimnis: in der Oberflaeche nur maskiert anzeigen, nie ins Audit-Log oder in Fehlermeldungen schreiben.';
 COMMENT ON COLUMN m4.recipients.webhook_format IS 'Bestimmt das JSON-Format der Nachricht (Teams, Discord, Slack und Mattermost erwarten unterschiedliche Felder).';
+COMMENT ON COLUMN m4.recipients.min_risk_level IS 'Benachrichtigt wird ab dieser Stufe (risk_rank >= m4.risk_rank(min_risk_level)).';
+COMMENT ON COLUMN m4.recipients.notify_resolved IS 'Auch Entwarnung senden, wenn ein gemeldeter Treffer in M3 erledigt ist (status = resolved).';
 
 CREATE INDEX recipients_group_id_idx ON m4.recipients (group_id);
 
 CREATE TRIGGER recipients_touch_updated_at
     BEFORE UPDATE ON m4.recipients
-    FOR EACH ROW EXECUTE FUNCTION m4.touch_updated_at();
-
--- ---------------------------------------------------------------- notification_rules
--- Matrix aus Schweregrad, Gruppe, Kanal und Zeitverhalten.
--- risk_level nutzt dieselben Werte wie m3.risk_assessments.risk_level.
-
-CREATE TABLE m4.notification_rules (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    risk_level  text        NOT NULL
-        CHECK (risk_level IN ('critical', 'high', 'medium', 'low', 'info')),
-    group_id    bigint      NOT NULL REFERENCES m4.recipient_groups (id) ON DELETE CASCADE,
-    channel     text        NOT NULL
-        CHECK (channel IN ('email', 'telegram', 'webhook')),
-    timing      text        NOT NULL DEFAULT 'immediate'
-        CHECK (timing IN ('immediate', 'daily', 'weekly')),
-    notify_resolved boolean NOT NULL DEFAULT false,
-    conditions  jsonb       NOT NULL DEFAULT '{}'
-        CHECK (jsonb_typeof(conditions) = 'object'),
-    is_active   boolean     NOT NULL DEFAULT true,
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    updated_at  timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (risk_level, group_id, channel)
-);
-
-COMMENT ON TABLE m4.notification_rules IS 'Beispiel: critical -> IT-Security und Geschaeftsfuehrung sofort, medium -> Management woechentlich.';
-COMMENT ON COLUMN m4.notification_rules.notify_resolved IS 'Auch Entwarnung senden, wenn ein gemeldeter Treffer in M3 erledigt ist (status = resolved).';
-COMMENT ON COLUMN m4.notification_rules.conditions IS 'Zusaetzliche Filter auf Spalten von m3.findings_current, z. B. {"internet_exposed": true, "exclude_trust_labels": ["CONTRADICTORY"]}. Leer = keine Filter.';
-
-CREATE INDEX notification_rules_group_id_idx ON m4.notification_rules (group_id);
-
-CREATE TRIGGER notification_rules_touch_updated_at
-    BEFORE UPDATE ON m4.notification_rules
     FOR EACH ROW EXECUTE FUNCTION m4.touch_updated_at();
 
 -- ---------------------------------------------------------------- notification_log
@@ -194,7 +181,6 @@ CREATE TABLE m4.notification_log (
     risk_level         text        NOT NULL
         CHECK (risk_level IN ('critical', 'high', 'medium', 'low', 'info')),
     risk_rank          smallint    GENERATED ALWAYS AS (m4.risk_rank(risk_level)) STORED,
-    rule_id            bigint      REFERENCES m4.notification_rules (id) ON DELETE SET NULL,
     recipient_id       bigint      NOT NULL REFERENCES m4.recipients (id) ON DELETE RESTRICT,
     channel            text        NOT NULL
         CHECK (channel IN ('email', 'telegram', 'webhook')),
@@ -252,6 +238,39 @@ CREATE TRIGGER item_status_touch_updated_at
     BEFORE UPDATE ON m4.item_status
     FOR EACH ROW EXECUTE FUNCTION m4.touch_updated_at();
 
+-- ---------------------------------------------------------------- status_rules
+-- Automatische Bearbeitung: Meldungen, auf die alle gesetzten Bedingungen zutreffen, bekommen den Zielstatus.
+-- Leere Bedingung = egal. Standardmaessig nur Meldungen mit Status "new", damit Handarbeit nie ueberschrieben wird.
+-- Angewendet von M4 (POST /status-rules/run, n8n alle 15 Minuten) und per Knopf in der Oberflaeche.
+
+CREATE TABLE m4.status_rules (
+    id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name           text        NOT NULL CHECK (btrim(name) <> ''),
+    is_active      boolean     NOT NULL DEFAULT true,
+    from_status    text        NOT NULL DEFAULT 'new'
+        CHECK (from_status IN ('new', 'open')),           -- open = new oder in_progress
+    target_status  text        NOT NULL
+        CHECK (target_status IN ('in_progress', 'done', 'irrelevant')),
+    min_age_days   integer     CHECK (min_age_days > 0),
+    max_trust      numeric(3,2) CHECK (max_trust > 0 AND max_trust <= 1),   -- trust_score < max_trust
+    trust_labels   text[]      CHECK (trust_labels <@ ARRAY['CONFIRMED', 'UNCONFIRMED', 'CONTRADICTORY']),
+    categories     text[]      CHECK (categories <@ ARRAY['VULNERABILITY', 'ATTACK', 'OUTAGE', 'REGULATION', 'GEOPOLITICS', 'OTHER']),
+    affected       boolean,                                -- true: nur mit offenen Treffern, false: nur ohne
+    last_run_at    timestamptz,
+    last_run_count integer,
+    created_by     bigint      REFERENCES m4.users (id) ON DELETE RESTRICT,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    updated_at     timestamptz NOT NULL DEFAULT now(),
+    -- Eine Regel ohne Bedingung wuerde alle Meldungen treffen
+    CHECK (num_nonnulls(min_age_days, max_trust, trust_labels, categories, affected) >= 1)
+);
+
+COMMENT ON TABLE m4.status_rules IS 'Automatische Bearbeitung von Meldungen (Bearbeitungsstatus in item_status). Alle gesetzten Bedingungen muessen zutreffen.';
+
+CREATE TRIGGER status_rules_touch_updated_at
+    BEFORE UPDATE ON m4.status_rules
+    FOR EACH ROW EXECUTE FUNCTION m4.touch_updated_at();
+
 -- ---------------------------------------------------------------- audit_log
 -- Aenderungen an Quellen, Regeln, Empfaengern, Inventar, Benutzern sowie Anmeldungen. Nur anhaengen.
 -- username ist ein Schnappschuss, damit der Eintrag auch bei geaendertem Benutzernamen lesbar bleibt.
@@ -285,21 +304,11 @@ CREATE TRIGGER audit_log_append_only
     FOR EACH ROW EXECUTE FUNCTION m4.forbid_change();
 
 -- ---------------------------------------------------------------- Startdaten
--- Gruppen und Standardregeln nach Projektidee 2.8. Empfaenger pflegt der Admin in der Oberflaeche.
+-- Die drei Zielgruppen der Empfehlungstexte (m3.recommendations.audience). Empfaenger pflegt der Admin in der Oberflaeche.
 
 INSERT INTO m4.recipient_groups (name, audience) VALUES
     ('IT-Security',        'it_security'),
     ('Management',         'management'),
     ('Geschaeftsfuehrung', 'executive');
-
-INSERT INTO m4.notification_rules (risk_level, group_id, channel, timing)
-SELECT r.risk_level, g.id, 'email', r.timing
-FROM (VALUES
-    ('critical', 'IT-Security',        'immediate'),
-    ('critical', 'Geschaeftsfuehrung', 'immediate'),
-    ('high',     'IT-Security',        'immediate'),
-    ('medium',   'Management',         'weekly')
-) AS r (risk_level, group_name, timing)
-JOIN m4.recipient_groups g ON g.name = r.group_name;
 
 COMMIT;

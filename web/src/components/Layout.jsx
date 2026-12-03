@@ -1,14 +1,34 @@
 import { NavLink, Outlet } from 'react-router-dom'
 import { useAuth } from '../auth.jsx'
 import { ROLE, label } from '../labels.js'
+import ThemeToggle from './ThemeToggle.jsx'
+import Logo from './Logo.jsx'
 
+// Navigation in Bereichen. Ein Bereich ohne sichtbaren Eintrag (z. B. Verwaltung fuer Betrachter) entfaellt ganz.
 const NAV = [
-  { to: '/', label: 'Übersicht', end: true },
-  { to: '/reports', label: 'Meldungen' },
-  { to: '/findings', label: 'Betroffene Systeme' },
-  { to: '/assets', label: 'Inventar' },
-  { to: '/sources', label: 'Quellen' },
-  { to: '/users', label: 'Benutzer', role: 'admin' },
+  {
+    title: 'Lagebild',
+    items: [
+      { to: '/', label: 'Übersicht', end: true },
+      { to: '/reports', label: 'Meldungen' },
+      { to: '/findings', label: 'Betroffene Systeme' },
+    ],
+  },
+  {
+    title: 'Daten',
+    items: [
+      { to: '/assets', label: 'Inventar' },
+      { to: '/sources', label: 'Quellen' },
+    ],
+  },
+  {
+    title: 'Verwaltung',
+    items: [
+      { to: '/automation', label: 'Automatik', role: 'admin' },
+      { to: '/notifications', label: 'Benachrichtigungen', role: 'admin' },
+      { to: '/users', label: 'Benutzer', role: 'admin' },
+    ],
+  },
 ]
 
 export default function Layout() {
@@ -17,15 +37,24 @@ export default function Layout() {
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true" />
+          <Logo size={30} />
           Argos AI
         </div>
         <nav>
-          {NAV.filter((item) => !item.role || can(item.role)).map((item) => (
-            <NavLink key={item.to} to={item.to} end={item.end} className="nav-link">
-              {item.label}
-            </NavLink>
-          ))}
+          {NAV.map((section) => {
+            const items = section.items.filter((item) => !item.role || can(item.role))
+            if (items.length === 0) return null
+            return (
+              <div key={section.title} className="nav-section">
+                <div className="nav-section-title">{section.title}</div>
+                {items.map((item) => (
+                  <NavLink key={item.to} to={item.to} end={item.end} className="nav-link">
+                    {item.label}
+                  </NavLink>
+                ))}
+              </div>
+            )
+          })}
         </nav>
         <div className="sidebar-footer">
           <NavLink to="/account" className="nav-link">
@@ -36,6 +65,7 @@ export default function Layout() {
         </div>
       </aside>
       <main className="content">
+        <div className="topbar"><ThemeToggle /></div>
         <Outlet />
       </main>
     </div>

@@ -41,7 +41,8 @@ def data():
     ids["source"] = src
     for key, title, cves in [("hit", f"Kritische Luecke in TestOS {N}", [CVE_REPORT]),
                              ("other", f"Bestaetigung TestOS {N}", [CVE_REPORT]),
-                             ("plain", f"Allgemeine Meldung {N}", [])]:
+                             ("plain", f"Allgemeine Meldung {N}", []),
+                             ("waiting", f"Noch nicht analysiert {N}", [])]:
         ids[key] = q("""INSERT INTO public.raw_items (source_id, external_id, url, title, body, title_de, body_de,
                                                       translation_status, cve_ids, content_hash, published_at)
                         VALUES (%s, %s, %s, %s, 'Text', %s, 'Text', 'not_needed', %s, md5(%s) || md5(%s), now())
@@ -98,7 +99,7 @@ def data():
     yield ids
 
     conn.execute("DELETE FROM m4.item_status WHERE raw_item_id = ANY(%s) OR match_id = ANY(%s)",
-                 ([ids["hit"], ids["other"], ids["plain"]], [ids["m_report"], ids["m_inventory"]]))
+                 ([ids["hit"], ids["other"], ids["plain"], ids["waiting"]], [ids["m_report"], ids["m_inventory"]]))
     conn.execute("""DELETE FROM m3.evidence WHERE risk_assessment_id IN
                     (SELECT id FROM m3.risk_assessments WHERE match_id = ANY(%s))""", ([ids["m_report"], ids["m_inventory"]],))
     conn.execute("""DELETE FROM m3.recommendations WHERE risk_assessment_id IN
@@ -108,7 +109,7 @@ def data():
     conn.execute("DELETE FROM m3.sbom_components WHERE asset_id = %s", (asset,))
     conn.execute("DELETE FROM m3.assets WHERE id = %s", (asset,))
     conn.execute("DELETE FROM m2.clusters WHERE id = %s", (cluster,))
-    raw = [ids["hit"], ids["other"], ids["plain"]]
+    raw = [ids["hit"], ids["other"], ids["plain"], ids["waiting"]]
     for table in ("m2.trust_scores", "m2.summaries"):
         conn.execute(f"DELETE FROM {table} WHERE raw_item_id = ANY(%s)", (raw,))
     conn.execute("DELETE FROM public.raw_items WHERE id = ANY(%s)", (raw,))
@@ -166,7 +167,19 @@ def test_list_filters(client, viewer, data):
 
 def test_pagination(client, viewer):
     r = client.get("/api/reports", params={"q": str(N), "limit": 1}, headers=viewer).json()
-    assert r["total"] == 3 and len(r["items"]) == 1
+    assert r["total"] == 4 and len(r["items"]) == 1
+
+
+def test_analyzed_filter(client, viewer, data):
+    done = ids_of(client.get("/api/reports", params={"q": str(N), "analyzed": True}, headers=viewer))
+    assert set(done) == {data["hit"], data["other"], data["plain"]}
+    waiting = client.get("/api/reports", params={"q": str(N), "analyzed": False}, headers=viewer).json()["items"]
+    assert [i["id"] for i in waiting] == [data["waiting"]] and waiting[0]["category"] is None
+
+
+def test_progress(client, viewer):
+    p = client.get("/api/reports/progress", headers=viewer).json()
+    assert p["total"] >= 4 and p["analyzed"] >= 3 and p["total"] > p["analyzed"]
 
 
 def test_detail(client, viewer, data):
@@ -228,6 +241,29 @@ def test_assets(client, viewer, data):
 
 def test_dashboard(client, viewer):
     d = client.get("/api/dashboard", headers=viewer).json()
-    assert d["findings_by_level"]["critical"] >= 1 and d["findings_by_level"]["high"] >= 1
-    assert d["reports"]["last_24h"] >= 3
+    assert d["findings_by_level"]["critical"] >= 1
+    # Der hohe Inventarfund wurde in test_inventory_finding_status als nicht relevant markiert: nicht mitgezaehlt
+    assert d["findings"]["hidden_done"] >= 1
+    assert d["reports"]["last_24h"] >= 4
+    assert d["reports"]["total"] >= 4 and d["reports"]["analyzed"] >= 3
+    assert d["reports"]["total"] - d["reports"]["analyzed"] >= 1             # die wartende Meldung
     assert any(f["cve_id"] == CVE_REPORT for f in d["top_findings"])
+
+
+def test_dashboard_counts_only_open_work(client, analyst, viewer, data):
+    """Erledigt oder nicht relevant markierte Treffer verschwinden aus den Kennzahlen und kommen bei Ruecknahme zurueck."""
+    def counts():
+        d = client.get("/api/dashboard", headers=viewer).json()
+        return d["findings_by_level"]["critical"], d["findings"]["hidden_done"], d["top_findings"]
+
+    critical, hidden, _ = counts()
+    url = f"/api/reports/{data['hit']}/status"
+    assert client.put(url, json={"status": "done"}, headers=analyst).status_code == 200
+    critical_after, hidden_after, top = counts()
+    assert critical_after == critical - 1 and hidden_after == hidden + 1
+    assert all(f["match_id"] != data["m_report"] for f in top)
+    todo = client.get("/api/findings", params={"q": f"m4-test-fw-{N}", "status": "todo"}, headers=viewer).json()
+    assert data["m_report"] not in [f["match_id"] for f in todo["items"]]
+
+    assert client.put(url, json={"status": "in_progress"}, headers=analyst).status_code == 200
+    assert counts()[0] == critical

@@ -79,6 +79,7 @@ def list_reports(
     trust_label: TrustLabel | None = None,
     min_risk: RiskLevel | None = Query(default=None, description="Nur Meldungen mit Treffern ab dieser Stufe"),
     affected: bool | None = Query(default=None, description="true = nur Meldungen mit offenen Treffern"),
+    analyzed: bool | None = Query(default=None, description="true = nur von M2 analysierte Meldungen, false = nur wartende"),
     status: ItemStatus | None = None,
     source_id: int | None = None,
     sort: Literal["newest", "risk", "trust"] = "newest",
@@ -107,6 +108,10 @@ def list_reports(
         where.append("f.raw_item_id IS NOT NULL")
     elif affected is False:
         where.append("f.raw_item_id IS NULL")
+    if analyzed is True:
+        where.append("sm.raw_item_id IS NOT NULL")
+    elif analyzed is False:
+        where.append("sm.raw_item_id IS NULL")
     if status:
         where.append("coalesce(st.status, 'new') = %(status)s")
         params["status"] = status
@@ -119,6 +124,21 @@ def list_reports(
     for row in rows:
         del row["total"]
     return {"total": total, "limit": limit, "offset": offset, "items": rows}
+
+
+# Muss vor /{raw_item_id} stehen, sonst wird "progress" als ID gelesen.
+@router.get("/progress")
+def analysis_progress(_: dict = Depends(current_user), conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Wie viele Meldungen M1 uebersetzt und M2 analysiert hat."""
+    return conn.execute(
+        """SELECT count(*)                                                    AS total,
+                  count(*) FILTER (WHERE r.translation_status = 'pending')    AS translation_pending,
+                  count(sm.raw_item_id)                                       AS analyzed,
+                  count(*) FILTER (WHERE sm.raw_item_id IS NULL AND pf.raw_item_id IS NOT NULL) AS analysis_failed,
+                  max(sm.analyzed_at)                                         AS last_analyzed_at
+             FROM public.raw_items r
+             LEFT JOIN m2.summaries sm ON sm.raw_item_id = r.id
+             LEFT JOIN m2.processing_failures pf ON pf.raw_item_id = r.id""").fetchone()
 
 
 @router.get("/{raw_item_id}")

@@ -4,7 +4,9 @@ REST-API fuer die Weboberflaeche, Konfiguration, Benachrichtigungen, Berichte.
 
 > **Stand:** Anmeldung (JWT), Rollen, Benutzerverwaltung, Audit-Log, Quellenverwaltung, Meldungen (Liste, Detail),
 > betroffene Systeme, Inventaruebersicht, Bearbeitungsstatus und Startseite sind umgesetzt, dazu die Weboberflaeche (`web/`).
-> **Folgt:** Inventar-Upload an M3, Fehlalarme, Empfaenger und Regeln, `/run-now`, `/notify`, Berichte.
+> Inventar- und SBOM-Upload, Fehlalarme (beides an M3 weitergereicht), Empfaenger, Gruppen und Regeln sowie der
+> manuelle Lauf (Webhook an n8n) sind ebenfalls fertig.
+> **Folgt:** `/notify` (Versand per E-Mail, Telegram, Webhook), Berichte.
 
 ## Endpunkte
 
@@ -18,6 +20,7 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | GET | `/api/auth/me` | viewer | Eigener Benutzer |
 | POST | `/api/auth/logout` | viewer | Meldet ab, macht alle Tokens des Benutzers ungueltig |
 | POST | `/api/auth/password` | viewer | `{"current_password", "new_password"}` -> neues Token, andere Sitzungen abgemeldet |
+| POST | `/api/auth/setup` | viewer | Erste Anmeldung mit Startpasswort: `{"new_password", "username"}` (Name nur beim Start-Admin) |
 | GET, POST | `/api/users` | admin | Benutzer auflisten, anlegen |
 | PATCH | `/api/users/{id}` | admin | Rolle, `is_active`, Passwort zuruecksetzen. Kein Loeschen |
 | GET | `/api/sources?status=` | viewer | Quellen mit letztem Abruf (`last_fetch` aus `fetch_runs`) |
@@ -25,13 +28,28 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | POST | `/api/sources` | admin | Quelle anlegen |
 | PATCH | `/api/sources/{id}` | admin | Aendern, aktivieren, sperren (`status`). Kein Loeschen |
 | GET | `/api/dashboard` | viewer | Kennzahlen fuer die Startseite und die wichtigsten offenen Treffer |
-| GET | `/api/reports` | viewer | Meldungen. Filter: `q` (Titel, Zusammenfassung, CVE), `category`, `trust_label`, `min_risk`, `affected`, `status`, `source_id`; `sort` = `newest`, `risk`, `trust`; `limit`, `offset` |
+| GET | `/api/reports` | viewer | Meldungen. Filter: `q` (Titel, Zusammenfassung, CVE), `category`, `trust_label`, `min_risk`, `affected`, `analyzed`, `status`, `source_id`; `sort` = `newest`, `risk`, `trust`; `limit`, `offset` |
+| GET | `/api/reports/progress` | viewer | Wie viele Meldungen uebersetzt und von M2 analysiert sind |
 | GET | `/api/reports/{id}` | viewer | Meldung mit Zusammenfassung, Trust-Begruendung, Entitaeten, Cluster, Widerspruechen, CVE-Fakten, Treffern (inkl. Empfehlung und Belegen) und Status |
 | PUT | `/api/reports/{id}/status` | analyst | Bearbeitungsstatus `{"status", "note"}` |
 | GET | `/api/findings` | viewer | Offene Treffer (`m3.findings_current`). Filter: `q`, `min_risk`, `asset_id`, `origin` (`report`/`inventory`), `status`, `overdue`; `sort` = `risk`, `deadline`, `newest` |
 | GET | `/api/findings/{match_id}` | viewer | Ein Treffer, auch erledigte (`m3.findings_history`) |
 | PUT | `/api/findings/{match_id}/status` | analyst | Status eines Inventarfunds. Treffer zu einer Meldung: 409, Status ueber die Meldung setzen |
 | GET | `/api/assets` | viewer | Inventar (`m3.assets_overview`) |
+| POST | `/api/inventory/assets` | admin | Inventar-CSV (Datei), wird an M3 `/import/assets` weitergereicht. 422 mit `{"message", "errors": [{row, field, message}]}` |
+| POST | `/api/inventory/sbom?asset_key=&image_ref=` | admin | CycloneDX-JSON an M3 `/import/sbom` |
+| GET | `/api/suppressions` | analyst | Als Fehlalarm markierte Treffer (von M3) |
+| POST | `/api/suppressions` | analyst | `{"match_id", "reason"}`: Treffer als Fehlalarm markieren, M3 schliesst ihn sofort |
+| DELETE | `/api/suppressions/{id}` | analyst | Markierung aufheben, der naechste Lauf gleicht wieder ab |
+| POST | `/api/run-now` | analyst | Startet sofort einen Lauf in n8n (Webhook `run-now`, siehe unten). Antwort 202 |
+| GET, POST | `/api/recipients` | admin | Empfaenger mit eigener Regel: `name`, `audience`, `channel` (`email`, `telegram`, `webhook`), `address`, `webhook_format`, `min_risk_level`, `timing`, `notify_resolved`. Webhook-URL nur maskiert in Antworten |
+| PATCH | `/api/recipients/{id}` | admin | Aendern; Kanalwechsel nur mit neuer `address`; `is_active` statt Loeschen |
+| POST | `/api/recipients/{id}/test` | admin | Testnachricht senden. 502 mit verstaendlicher Meldung (ohne URL oder Token), wenn der Versand scheitert |
+| GET, POST | `/api/status-rules` | admin | Automatische Regeln: Bedingungen `min_age_days`, `max_trust`, `trust_labels`, `categories`, `affected`; `from_status` (`new`/`open`), `target_status` |
+| PATCH, DELETE | `/api/status-rules/{id}` | admin | Aendern (null leert eine Bedingung, mindestens eine bleibt) oder loeschen |
+| POST | `/api/status-rules/preview` | admin | Welche Meldungen eine (ungespeicherte) Regel jetzt aendern wuerde: `count`, `sample` |
+| POST | `/api/status-rules/run` | admin | Alle aktiven Regeln sofort anwenden |
+| POST | `/status-rules/run` | intern | Dasselbe fuer n8n (`X-API-Key`), Zeitplan `n8n/workflows/m4_status_rules.json` alle 15 Minuten |
 
 Rollen sind gestuft: `viewer` < `analyst` < `admin`. Eine Route fuer `analyst` erlaubt also auch Admins.
 
@@ -48,6 +66,13 @@ den Status der Meldung, Inventarfunde ohne Meldung haben einen eigenen.
 - Erster Admin aus `ADMIN_USERNAME` und `ADMIN_PASSWORD` (`.env`), nur solange es keinen aktiven Admin gibt.
   Ohne `ADMIN_PASSWORD` steht ein einmaliges Zufallspasswort im Log: `docker compose logs m4 | grep Startpasswort`.
 - Der letzte aktive Admin kann nicht herabgestuft oder deaktiviert werden (409).
+- **Schema-Aenderungen in bestehenden Datenbanken** nimmt M4 beim Start selbst vor (`SCHEMA_UPGRADES` in `app/main.py`,
+  nur im Schema `m4`): Spalten fuer Startpasswoerter und die Umstellung von `notification_rules` auf Regeln je Empfaenger.
+  Alte Regeln werden dabei in die Empfaenger uebernommen, danach wird die Tabelle entfernt.
+- **Startpasswoerter:** Wurde der Start-Admin mit Zufallspasswort angelegt, muss er bei der ersten Anmeldung einen eigenen
+  Benutzernamen und ein eigenes Passwort waehlen (`users.must_change_username`, `must_change_password`). Vom Admin angelegte
+  oder zurueckgesetzte Passwoerter sind ebenfalls Startpasswoerter. Bis zur Aenderung antworten alle Routen ausser
+  `/api/auth/*` mit 403.
 
 **Geheimnisse beim Start**
 
@@ -61,6 +86,32 @@ damit sich niemand mit ihnen ein Admin-Token bauen kann.
 **Audit-Log:** Anmeldungen (auch fehlgeschlagene), Abmeldungen, Passwortwechsel und jede Aenderung an Benutzern
 und Quellen. Bei Aenderungen stehen nur die geaenderten Felder mit altem und neuem Wert drin, nie Passwoerter.
 
+**Verbindungen zu anderen Diensten** (nur im internen Docker-Netz):
+
+| Variable | Standard | Zweck |
+|---|---|---|
+| `M3_URL` | `http://m3:8000` | Import und Fehlalarme, mit Header `X-API-Key: INTERNAL_API_KEY` |
+| `N8N_RUN_NOW_URL` | `http://n8n:5678/webhook/run-now` | Manueller Lauf, mit Header `X-Webhook-Secret: WEBHOOK_SECRET` |
+
+Der Workflow `n8n/workflows/m4_run_now.json` prueft das Secret (sonst 401), antwortet sofort mit 202 und ruft dann
+M1 `/fetch/due`, M1 `/translate`, M2 `/run` und M3 `/run` nacheinander auf. Ergebnis: n8n-Oberflaeche, Reiter "Executions".
+Ins Audit-Log kommen bei Importen nur Dateiname, Groesse und Zaehler, bei Empfaengern nie die Webhook-URL.
+
+**Versand** (`app/senders.py`, genutzt von der Testnachricht und spaeter von `/notify`):
+
+| Kanal | Einrichtung in der `.env` | Format |
+|---|---|---|
+| E-Mail | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_STARTTLS` | Text-Mail |
+| Telegram | `TELEGRAM_BOT_TOKEN` (Bot bei @BotFather anlegen, Bot in den Chat holen) | Textnachricht |
+| Webhook | nichts, die URL steht beim Empfaenger | Discord-Embed, Teams Adaptive Card, Slack, Mattermost oder allgemeines JSON |
+
+Fehlermeldungen enthalten nie Webhook-URL oder Bot-Token. Testnachrichten enthalten keine Inventar- oder Meldungsdaten.
+
+**Automatische Regeln:** Alle gesetzten Bedingungen muessen zutreffen. Standardmaessig nur fuer Meldungen mit Status
+`new`, damit Handarbeit nie ueberschrieben wird. Jede geaenderte Meldung bekommt eine Notiz mit dem Regelnamen,
+jeder Lauf einen Eintrag im Audit-Log (bis zu 100 IDs). Meldungen ohne Trust-Score treffen Bedingungen zur
+Glaubwuerdigkeit nicht.
+
 **Quellen:** `config` darf keine Zugangsdaten enthalten (Schluessel wie `password`, `token`, `api_key` -> 422),
 die gehoeren in die `.env`.
 
@@ -72,8 +123,9 @@ M3 wird ausschliesslich ueber die Views `m3.findings_current`, `m3.findings_hist
 | Tabelle | Zweck |
 |---|---|
 | `users` | Anmeldung, Rollen `admin`, `analyst`, `viewer` |
-| `recipient_groups`, `recipients` | Empfaenger je Zielgruppe (`it_security`, `management`, `executive`) |
-| `notification_rules` | Risikostufe -> Gruppe, Kanal, sofort/taeglich/woechentlich |
+| `recipient_groups` | Die drei festen Zielgruppen der Empfehlungstexte (`it_security`, `management`, `executive`) |
+| `recipients` | Empfaenger = ein Kanal mit eigener Regel: ab welcher Risikostufe, sofort/taeglich/woechentlich, Entwarnung |
+| `status_rules` | Automatische Regeln fuer den Bearbeitungsstatus von Meldungen |
 | `notification_log` | Versandprotokoll (im Arbeitspaket `notifications`) |
 | `item_status` | Bearbeitungsstatus je Meldung bzw. Inventarfund (im Arbeitspaket `alert_status`) |
 | `audit_log` | Aenderungsprotokoll, nur anhaengen |

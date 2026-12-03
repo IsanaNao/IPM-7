@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import { useAuth } from '../auth.jsx'
 import { Card, Empty, ErrorBox, Loading, useApi } from '../components/ui.jsx'
@@ -81,6 +81,11 @@ function SourceForm({ initial, onCancel, onSaved }) {
 export default function Sources() {
   const { can } = useAuth()
   const { data, error, loading, reload } = useApi('/api/sources')
+  // Abrufe laufen im Hintergrund (n8n): Liste regelmaessig neu laden, damit neue Ergebnisse ohne Neuladen erscheinen
+  useEffect(() => {
+    const timer = setInterval(reload, 30000)
+    return () => clearInterval(timer)
+  }, [reload])
   const [editing, setEditing] = useState(null)
   const [actionError, setActionError] = useState(null)
   const isAdmin = can('admin')
@@ -100,7 +105,10 @@ export default function Sources() {
     <>
       <header className="page-header">
         <h1>Quellen</h1>
-        <p className="muted">Woher Argos AI seine Meldungen bezieht und ob der letzte Abruf geklappt hat.</p>
+        <p className="muted">
+          Woher Argos AI seine Meldungen bezieht und ob der letzte Abruf geklappt hat. Fällige Quellen werden jede Minute
+          abgerufen, „Jetzt ausführen“ auf der Übersicht ruft alle sofort ab. Die Liste aktualisiert sich alle 30 Sekunden.
+        </p>
       </header>
       <ErrorBox error={error || actionError} />
 

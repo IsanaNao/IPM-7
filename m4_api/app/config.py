@@ -26,6 +26,25 @@ LOGIN_LOCK_MINUTES = max(1, int(os.getenv("M4_LOGIN_LOCK_MINUTES", "15")))
 
 MIN_PASSWORD_LENGTH = 10
 
+# Andere Dienste im internen Docker-Netz
+M3_URL = os.getenv("M3_URL", "http://m3:8000")
+# Webhook fuer einen manuellen Lauf (n8n/workflows/m4_run_now.json). Gleicher Standard wie in docker-compose.yml.
+N8N_RUN_NOW_URL = os.getenv("N8N_RUN_NOW_URL", "http://n8n:5678/webhook/run-now")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "dev-webhook-secret")
+
+# Versand von Benachrichtigungen. Leer = Kanal nicht eingerichtet (Senden meldet dann einen verstaendlichen Fehler).
+SMTP_HOST = os.getenv("SMTP_HOST", "")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587") or 587)
+SMTP_USER = os.getenv("SMTP_USER", "")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", "") or SMTP_USER
+SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").lower() not in ("false", "0", "no")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+
+# Uploads, die M4 an M3 weiterreicht (gleiche Grenzen wie M3)
+MAX_CSV_BYTES = int(os.getenv("M4_MAX_CSV_BYTES", str(5 * 1024 * 1024)))
+MAX_SBOM_BYTES = int(os.getenv("M4_MAX_SBOM_BYTES", str(20 * 1024 * 1024)))
+
 # Werte, die im Repository stehen oder standen und deshalb oeffentlich sind. Sie gelten als "nicht gesetzt".
 PLACEHOLDER_JWT_SECRETS = frozenset({
     "change-me-jwt",

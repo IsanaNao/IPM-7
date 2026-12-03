@@ -1,4 +1,6 @@
 import { Link } from 'react-router-dom'
+import AnalysisProgress from '../components/AnalysisProgress.jsx'
+import RunNow from '../components/RunNow.jsx'
 import { Card, Empty, ErrorBox, Loading, RiskBadge, StatusBadge, useApi } from '../components/ui.jsx'
 import { ACTION, RISK, RISK_LEVELS, deadlineText, label } from '../labels.js'
 
@@ -13,7 +15,7 @@ function Stat({ value, title, to, tone }) {
 }
 
 export default function Dashboard() {
-  const { data, error, loading } = useApi('/api/dashboard')
+  const { data, error, loading, reload } = useApi('/api/dashboard')
   if (loading && !data) return <Loading />
   if (error) return <ErrorBox error={error} />
 
@@ -22,15 +24,18 @@ export default function Dashboard() {
 
   return (
     <>
-      <header className="page-header">
-        <h1>Übersicht</h1>
-        <p className="muted">Was betrifft das Unternehmen gerade, und was ist zuerst zu tun?</p>
+      <header className="page-header page-header-actions">
+        <div>
+          <h1>Übersicht</h1>
+          <p className="muted">Was betrifft das Unternehmen gerade, und was ist zuerst zu tun?</p>
+        </div>
+        <RunNow onStarted={() => setTimeout(reload, 30000)} />
       </header>
 
       <div className="stats">
-        <Stat value={levels.critical + levels.high} title="Kritische und hohe Treffer" to="/findings?min_risk=high"
+        <Stat value={levels.critical + levels.high} title="Kritische und hohe Treffer" to="/findings?min_risk=high&status=todo"
               tone={levels.critical + levels.high > 0 ? 'bad' : 'good'} />
-        <Stat value={data.findings.overdue} title="Treffer mit überschrittener Frist" to="/findings?overdue=true&sort=deadline"
+        <Stat value={data.findings.overdue} title="Treffer mit überschrittener Frist" to="/findings?overdue=true&sort=deadline&status=todo"
               tone={data.findings.overdue > 0 ? 'bad' : 'good'} />
         <Stat value={data.findings.affected_assets} title="Betroffene Systeme" to="/assets" />
         <Stat value={data.reports.last_24h} title="Neue Meldungen (24 Std.)" to="/reports" />
@@ -38,9 +43,13 @@ export default function Dashboard() {
               to="/sources" tone={data.sources.failing > 0 ? 'warn' : 'good'} />
       </div>
 
-      <Card title="Offene Treffer nach Risikostufe">
+      <Card title="KI-Analyse der Meldungen">
+        <AnalysisProgress progress={data.reports} />
+      </Card>
+
+      <Card title="Zu erledigende Treffer nach Risikostufe">
         {totalFindings === 0 ? (
-          <Empty>Keine offenen Treffer. Das Inventar ist von keiner bekannten Meldung betroffen.</Empty>
+          <Empty>Nichts zu erledigen. Kein System hat einen offenen, unbearbeiteten Treffer.</Empty>
         ) : (
           <>
             <div className="level-bar" role="img"
@@ -51,7 +60,7 @@ export default function Dashboard() {
             </div>
             <div className="level-legend">
               {RISK_LEVELS.map((l) => (
-                <Link key={l} to={`/findings?min_risk=${l}`} className="legend-item">
+                <Link key={l} to={`/findings?min_risk=${l}&status=todo`} className="legend-item">
                   <span className={`legend-dot risk-${l}`} />
                   {label(RISK, l)} <strong>{levels[l]}</strong>
                 </Link>
@@ -59,11 +68,17 @@ export default function Dashboard() {
             </div>
           </>
         )}
+        {data.findings.hidden_done > 0 && (
+          <p className="muted small spacer">
+            {data.findings.hidden_done} Treffer als erledigt oder nicht relevant markiert und hier nicht mitgezählt.{' '}
+            <Link to="/findings">Alle Treffer anzeigen</Link>
+          </p>
+        )}
       </Card>
 
-      <Card title="Zuerst bearbeiten" actions={<Link to="/findings" className="btn">Alle Treffer</Link>}>
+      <Card title="Zuerst bearbeiten" actions={<Link to="/findings?status=todo" className="btn">Alle zu erledigenden</Link>}>
         {data.top_findings.length === 0 ? (
-          <Empty>Keine offenen Treffer.</Empty>
+          <Empty>Nichts zu erledigen.</Empty>
         ) : (
           <table className="table">
             <thead>
