@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import audit, config, db, security
-from .routers import auth, sources, users
+from .routers import auth, findings, reports, sources, users
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("m4")
@@ -101,7 +101,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="M4 Zentrale API und Benachrichtigung", lifespan=lifespan)
-for router in (auth.router, users.router, sources.router):
+for router in (auth.router, users.router, sources.router, reports.router, findings.router):
     app.include_router(router, dependencies=[Depends(require_ready)])
 
 

@@ -2,8 +2,9 @@
 
 REST-API fuer die Weboberflaeche, Konfiguration, Benachrichtigungen, Berichte.
 
-> **Stand:** Anmeldung (JWT), Rollen, Benutzerverwaltung, Audit-Log und Quellenverwaltung sind umgesetzt.
-> **Folgt:** Meldungen (Liste, Detail), Inventar-Upload an M3, Empfaenger und Regeln, `/run-now`, `/notify`, Oberflaeche, Berichte.
+> **Stand:** Anmeldung (JWT), Rollen, Benutzerverwaltung, Audit-Log, Quellenverwaltung, Meldungen (Liste, Detail),
+> betroffene Systeme, Inventaruebersicht, Bearbeitungsstatus und Startseite sind umgesetzt, dazu die Weboberflaeche (`web/`).
+> **Folgt:** Inventar-Upload an M3, Fehlalarme, Empfaenger und Regeln, `/run-now`, `/notify`, Berichte.
 
 ## Endpunkte
 
@@ -23,8 +24,20 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | GET | `/api/sources/{id}` | viewer | Eine Quelle |
 | POST | `/api/sources` | admin | Quelle anlegen |
 | PATCH | `/api/sources/{id}` | admin | Aendern, aktivieren, sperren (`status`). Kein Loeschen |
+| GET | `/api/dashboard` | viewer | Kennzahlen fuer die Startseite und die wichtigsten offenen Treffer |
+| GET | `/api/reports` | viewer | Meldungen. Filter: `q` (Titel, Zusammenfassung, CVE), `category`, `trust_label`, `min_risk`, `affected`, `status`, `source_id`; `sort` = `newest`, `risk`, `trust`; `limit`, `offset` |
+| GET | `/api/reports/{id}` | viewer | Meldung mit Zusammenfassung, Trust-Begruendung, Entitaeten, Cluster, Widerspruechen, CVE-Fakten, Treffern (inkl. Empfehlung und Belegen) und Status |
+| PUT | `/api/reports/{id}/status` | analyst | Bearbeitungsstatus `{"status", "note"}` |
+| GET | `/api/findings` | viewer | Offene Treffer (`m3.findings_current`). Filter: `q`, `min_risk`, `asset_id`, `origin` (`report`/`inventory`), `status`, `overdue`; `sort` = `risk`, `deadline`, `newest` |
+| GET | `/api/findings/{match_id}` | viewer | Ein Treffer, auch erledigte (`m3.findings_history`) |
+| PUT | `/api/findings/{match_id}/status` | analyst | Status eines Inventarfunds. Treffer zu einer Meldung: 409, Status ueber die Meldung setzen |
+| GET | `/api/assets` | viewer | Inventar (`m3.assets_overview`) |
 
 Rollen sind gestuft: `viewer` < `analyst` < `admin`. Eine Route fuer `analyst` erlaubt also auch Admins.
+
+**Bearbeitungsstatus bei Treffern:** In den Antworten von `/api/findings` heisst er `work_status` (und `work_note`),
+weil `status` schon der Zustand des Treffers in M3 ist (`open`/`resolved`). Treffer zu einer Meldung teilen sich
+den Status der Meldung, Inventarfunde ohne Meldung haben einen eigenen.
 
 **Anmeldung**
 - Passwoerter mit argon2, mindestens 10 Zeichen.
