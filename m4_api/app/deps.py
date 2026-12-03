@@ -23,8 +23,12 @@ def _unauthorized(detail: str = "Nicht angemeldet oder Sitzung abgelaufen") -> H
     return HTTPException(status_code=401, detail=detail, headers={"WWW-Authenticate": "Bearer"})
 
 
-def current_user(creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
-                 conn: psycopg.Connection = Depends(get_conn)) -> dict:
+SETUP_REQUIRED = "Bitte zuerst Benutzername bzw. Passwort aendern"
+
+
+def authenticated_user(creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+                       conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Angemeldeter Benutzer, auch wenn er sein Startpasswort noch aendern muss (nur fuer /api/auth/*)."""
     if creds is None:
         raise _unauthorized()
     try:
@@ -33,11 +37,19 @@ def current_user(creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
     except (jwt.PyJWTError, ValueError):
         raise _unauthorized()
     user = conn.execute(
-        "SELECT id, username, role, is_active, token_version FROM m4.users WHERE id = %s", (user_id,)
+        """SELECT id, username, role, is_active, token_version, must_change_password, must_change_username
+             FROM m4.users WHERE id = %s""", (user_id,)
     ).fetchone()
     # Deaktivierung, Passwort- oder Rollenwechsel erhoehen token_version: alte Tokens gelten dann nicht mehr.
     if not user or not user["is_active"] or user["token_version"] != payload["ver"]:
         raise _unauthorized()
+    return user
+
+
+def current_user(user: dict = Depends(authenticated_user)) -> dict:
+    """Angemeldeter Benutzer mit eigenem Passwort. Solange ein Startpasswort gilt: 403 mit SETUP_REQUIRED."""
+    if user["must_change_password"] or user["must_change_username"]:
+        raise HTTPException(status_code=403, detail=SETUP_REQUIRED)
     return user
 
 

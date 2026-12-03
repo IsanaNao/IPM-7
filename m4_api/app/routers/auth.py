@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from .. import audit, config, security
 from ..db import get_conn
-from ..deps import current_user
+from ..deps import authenticated_user
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -27,14 +27,20 @@ class PasswordChange(BaseModel):
     new_password: str = Field(min_length=config.MIN_PASSWORD_LENGTH, max_length=256)
 
 
+class Setup(BaseModel):
+    username: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{3,64}$")
+    new_password: str = Field(min_length=config.MIN_PASSWORD_LENGTH, max_length=256)
+
+
+def _user_out(user: dict) -> dict:
+    return {"id": user["id"], "username": user["username"], "role": user["role"],
+            "must_change_password": user["must_change_password"],
+            "must_change_username": user["must_change_username"]}
+
+
 def _token_response(user: dict) -> dict:
     token, expires_at = security.create_token(user)
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_at": expires_at,
-        "user": {"id": user["id"], "username": user["username"], "role": user["role"]},
-    }
+    return {"access_token": token, "token_type": "bearer", "expires_at": expires_at, "user": _user_out(user)}
 
 
 @router.post("/login")
@@ -42,7 +48,8 @@ def login(body: LoginRequest, request: Request, conn: psycopg.Connection = Depen
     now = datetime.now(timezone.utc)
     with conn.transaction():
         user = conn.execute(
-            """SELECT id, username, password_hash, role, is_active, token_version, failed_login_count, locked_until
+            """SELECT id, username, password_hash, role, is_active, token_version, failed_login_count, locked_until,
+                      must_change_password, must_change_username
                  FROM m4.users WHERE lower(username) = lower(%s) FOR UPDATE""",
             (body.username,),
         ).fetchone()
@@ -82,30 +89,68 @@ def login(body: LoginRequest, request: Request, conn: psycopg.Connection = Depen
 
 
 @router.get("/me")
-def me(user: dict = Depends(current_user)) -> dict:
-    return {"id": user["id"], "username": user["username"], "role": user["role"]}
+def me(user: dict = Depends(authenticated_user)) -> dict:
+    return _user_out(user)
 
 
 @router.post("/logout", status_code=204)
-def logout(request: Request, user: dict = Depends(current_user), conn: psycopg.Connection = Depends(get_conn)) -> None:
+def logout(request: Request, user: dict = Depends(authenticated_user), conn: psycopg.Connection = Depends(get_conn)) -> None:
     """Macht alle Tokens des Benutzers ungueltig (auch auf anderen Geraeten)."""
     with conn.transaction():
         conn.execute("UPDATE m4.users SET token_version = token_version + 1 WHERE id = %s", (user["id"],))
         audit.write(conn, request, user, "logout", "user", user["id"])
 
 
+RETURNING_USER = "RETURNING id, username, role, token_version, must_change_password, must_change_username"
+
+
 @router.post("/password")
-def change_password(body: PasswordChange, request: Request, user: dict = Depends(current_user),
+def change_password(body: PasswordChange, request: Request, user: dict = Depends(authenticated_user),
                     conn: psycopg.Connection = Depends(get_conn)) -> dict:
     row = conn.execute("SELECT password_hash FROM m4.users WHERE id = %s", (user["id"],)).fetchone()
     if not security.verify_password(row["password_hash"], body.current_password):
         raise HTTPException(status_code=400, detail="Aktuelles Passwort ist falsch")
+    if body.new_password == body.current_password:
+        raise HTTPException(status_code=400, detail="Das neue Passwort muss sich vom bisherigen unterscheiden")
     with conn.transaction():
         updated = conn.execute(
-            """UPDATE m4.users SET password_hash = %s, token_version = token_version + 1
-                WHERE id = %s RETURNING id, username, role, token_version""",
+            f"""UPDATE m4.users SET password_hash = %s, token_version = token_version + 1, must_change_password = false
+                 WHERE id = %s {RETURNING_USER}""",
             (security.hash_password(body.new_password), user["id"]),
         ).fetchone()
         audit.write(conn, request, user, "password_change", "user", user["id"])
     # Neues Token, damit die aktuelle Sitzung weiterlaeuft; alle anderen sind abgemeldet.
+    return _token_response(updated)
+
+
+@router.post("/setup")
+def first_setup(body: Setup, request: Request, user: dict = Depends(authenticated_user),
+                conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Erste Anmeldung mit Startpasswort: eigenes Passwort und (beim Start-Admin) eigener Benutzername.
+
+    Nur moeglich, solange must_change_password bzw. must_change_username gesetzt ist. Das aktuelle Passwort
+    wird nicht erneut abgefragt: die Anmeldung damit liegt gerade erst zurueck, und danach ist der Weg zu.
+    """
+    if not (user["must_change_password"] or user["must_change_username"]):
+        raise HTTPException(status_code=409, detail="Die Einrichtung ist bereits abgeschlossen")
+    if user["must_change_username"] and not body.username:
+        raise HTTPException(status_code=422, detail="Bitte einen eigenen Benutzernamen waehlen")
+    new_username = body.username if user["must_change_username"] else user["username"]
+    row = conn.execute("SELECT password_hash FROM m4.users WHERE id = %s", (user["id"],)).fetchone()
+    if security.verify_password(row["password_hash"], body.new_password):
+        raise HTTPException(status_code=400, detail="Das neue Passwort muss sich vom Startpasswort unterscheiden")
+    try:
+        with conn.transaction():
+            updated = conn.execute(
+                f"""UPDATE m4.users SET username = %s, password_hash = %s, token_version = token_version + 1,
+                           must_change_password = false, must_change_username = false
+                     WHERE id = %s {RETURNING_USER}""",
+                (new_username, security.hash_password(body.new_password), user["id"]),
+            ).fetchone()
+            details = {"password_changed": True}
+            if new_username != user["username"]:
+                details["username"] = {"old": user["username"], "new": new_username}
+            audit.write(conn, request, updated, "password_change", "user", user["id"], details)
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="Dieser Benutzername ist schon vergeben")
     return _token_response(updated)

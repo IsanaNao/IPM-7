@@ -1,0 +1,375 @@
+{
+  "id": "m4RunNow0000001",
+  "name": "M4 - Manueller Lauf aus der Oberflaeche (Webhook)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "run-now",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "f4000000-0000-4000-8000-000000000001",
+      "name": "Webhook: POST /webhook/run-now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "a4b1c2d3-0000-4000-8000-000000000001",
+      "notes": "Aufrufer: M4 (POST /api/run-now). Header X-Webhook-Secret muss WEBHOOK_SECRET entsprechen.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Nur M4 darf einen Lauf starten: geheimer Header wie WEBHOOK_SECRET (docker-compose.yml / .env).\nconst expected = $env.WEBHOOK_SECRET || '';\nconst got = ($input.first().json.headers || {})['x-webhook-secret'] || '';\nconst ok = expected.length > 0 && got === expected;\nreturn [{ json: { ok } }];"
+      },
+      "id": "f4000000-0000-4000-8000-000000000002",
+      "name": "Geheimen Header pruefen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c4000000-0000-4000-8000-000000000001",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f4000000-0000-4000-8000-000000000003",
+      "name": "Berechtigt?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"detail\": \"X-Webhook-Secret fehlt oder ist falsch\" } }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "f4000000-0000-4000-8000-000000000004",
+      "name": "Antwort 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"started_at\": $now.toUTC().toISO(), \"steps\": [\"m1 fetch (alle Quellen sofort)\", \"m1 translate\", \"m2 run\", \"m3 run\"] } }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "f4000000-0000-4000-8000-000000000005",
+      "name": "Antwort 202 (Lauf gestartet)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Quellen aus dem Aufruf von M4: jede wird sofort abgerufen, unabhaengig von ihrem Intervall.\n// Ohne Liste (z. B. Aufruf von Hand) wie im Zeitplan nur die faelligen Quellen.\nconst ids = ($('Webhook: POST /webhook/run-now').first().json.body || {}).source_ids || [];\nconst valid = ids.filter((id) => Number.isInteger(id) && id > 0);\nreturn valid.length ? valid.map((id) => ({ json: { path: '/fetch/' + id } })) : [{ json: { path: '/fetch/due' } }];"
+      },
+      "id": "f4000000-0000-4000-8000-000000000010",
+      "name": "Quellen aufteilen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://m1:8000{{ $json.path }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.INTERNAL_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 900000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "f4000000-0000-4000-8000-000000000006",
+      "name": "M1: Quelle sofort abrufen",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        -80
+      ],
+      "notes": "Je Quelle ein Aufruf (POST /fetch/{id}, scope manual). Laeuft eine Quelle schon, ueberspringt M1 sie.",
+      "notesInFlow": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ein Ergebnis fuer alle Quellen, damit die folgenden Schritte nur einmal laufen.\nconst bodies = $input.all().map((i) => i.json.body || {});\nconst sum = (k) => bodies.reduce((n, b) => n + (Number(b[k]) || 0), 0);\nreturn [{ json: { sources: sum('sources'), success: sum('success'), failed: sum('failed'), skipped: sum('skipped'), new_items: sum('new_items') } }];"
+      },
+      "id": "f4000000-0000-4000-8000-000000000011",
+      "name": "Abrufe zusammenfassen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://m1:8000/translate",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.INTERNAL_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 900000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "f4000000-0000-4000-8000-000000000007",
+      "name": "M1: uebersetzen",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://m2:8000/run",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.INTERNAL_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 900000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "f4000000-0000-4000-8000-000000000008",
+      "name": "M2: analysieren",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://m3:8000/run",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.INTERNAL_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 900000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "f4000000-0000-4000-8000-000000000009",
+      "name": "M3: abgleichen und bewerten",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        -80
+      ],
+      "notes": "Spaeter folgt hier M4 /notify.",
+      "notesInFlow": true
+    }
+  ],
+  "connections": {
+    "Webhook: POST /webhook/run-now": {
+      "main": [
+        [
+          {
+            "node": "Geheimen Header pruefen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Geheimen Header pruefen": {
+      "main": [
+        [
+          {
+            "node": "Berechtigt?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Berechtigt?": {
+      "main": [
+        [
+          {
+            "node": "Antwort 202 (Lauf gestartet)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Antwort 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Antwort 202 (Lauf gestartet)": {
+      "main": [
+        [
+          {
+            "node": "Quellen aufteilen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "M1: uebersetzen": {
+      "main": [
+        [
+          {
+            "node": "M2: analysieren",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "M2: analysieren": {
+      "main": [
+        [
+          {
+            "node": "M3: abgleichen und bewerten",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Quellen aufteilen": {
+      "main": [
+        [
+          {
+            "node": "M1: Quelle sofort abrufen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "M1: Quelle sofort abrufen": {
+      "main": [
+        [
+          {
+            "node": "Abrufe zusammenfassen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Abrufe zusammenfassen": {
+      "main": [
+        [
+          {
+            "node": "M1: uebersetzen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

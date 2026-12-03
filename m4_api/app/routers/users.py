@@ -14,7 +14,8 @@ from ..deps import require_role
 router = APIRouter(prefix="/api/users", tags=["users"])
 
 Role = Literal["admin", "analyst", "viewer"]
-USER_COLUMNS = "id, username, role, is_active, last_login_at, locked_until, created_at, updated_at"
+USER_COLUMNS = ("id, username, role, is_active, last_login_at, locked_until, must_change_password, "
+                "created_at, updated_at")
 
 
 class UserCreate(BaseModel):
@@ -40,7 +41,9 @@ def create_user(body: UserCreate, request: Request, admin: dict = Depends(requir
     try:
         with conn.transaction():
             row = conn.execute(
-                f"INSERT INTO m4.users (username, password_hash, role) VALUES (%s, %s, %s) RETURNING {USER_COLUMNS}",
+                # Vom Admin vergebenes Passwort ist ein Startpasswort: bei der ersten Anmeldung aendern
+                f"""INSERT INTO m4.users (username, password_hash, role, must_change_password)
+                    VALUES (%s, %s, %s, true) RETURNING {USER_COLUMNS}""",
                 (body.username, security.hash_password(body.password), body.role),
             ).fetchone()
             audit.write(conn, request, admin, "create", "user", row["id"],
@@ -84,10 +87,11 @@ def update_user(user_id: int, body: UserUpdate, request: Request, admin: dict = 
                        password_hash = COALESCE(%s, password_hash),
                        failed_login_count = CASE WHEN %s THEN 0 ELSE failed_login_count END,
                        locked_until = CASE WHEN %s THEN NULL ELSE locked_until END,
+                       must_change_password = must_change_password OR %s,
                        token_version = token_version + 1
                  WHERE id = %s RETURNING {USER_COLUMNS}""",
             (changes.get("role"), changes.get("is_active"), password_hash,
-             password_hash is not None, password_hash is not None, user_id),
+             password_hash is not None, password_hash is not None, password_hash is not None, user_id),
         ).fetchone()
         audit.write(conn, request, admin, "update", "user", user_id, details)
     return row

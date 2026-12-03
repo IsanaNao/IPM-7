@@ -48,9 +48,9 @@ def test_loading_schema_later_recovers_without_restart(empty_db):
     from app.main import app
     with TestClient(app) as client:
         assert client.get("/health").json()["status"] == "degraded"
-        # Wie in der README beschrieben: M1-Tabellen sind Voraussetzung, dann m4_initial.sql nachladen
+        # Wie in der README beschrieben: M1- und M2-Tabellen sind Voraussetzung, dann m4_initial.sql nachladen
         with psycopg.connect(empty_db, autocommit=True) as conn:
-            for file in ("m1_initial.sql", "m4_initial.sql"):
+            for file in ("m1_initial.sql", "m2_initial.sql", "m4_initial.sql"):
                 conn.execute((INIT_DIR / file).read_text(encoding="utf-8"))
         r = client.post("/api/auth/login", json={"username": "admin", "password": "admin-test-password"})
         assert r.status_code == 200, r.text

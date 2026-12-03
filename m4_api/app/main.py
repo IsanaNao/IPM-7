@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import audit, config, db, security
-from .routers import auth, sources, users
+from .routers import auth, findings, notifications, operations, reports, sources, status_rules, users
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("m4")
@@ -30,14 +30,18 @@ def ensure_admin(conn: psycopg.Connection) -> None:
         if conn.execute("SELECT 1 FROM m4.users WHERE role = 'admin' AND is_active").fetchone():
             return
         password = config.ADMIN_PASSWORD
-        if not password:
+        generated = not password
+        if generated:
             password = secrets.token_urlsafe(16)
-            log.warning("ADMIN_PASSWORD ist nicht gesetzt. Einmaliges Startpasswort fuer '%s': %s",
+            log.warning("ADMIN_PASSWORD ist nicht gesetzt. Einmaliges Startpasswort fuer '%s': %s "
+                        "(bei der ersten Anmeldung muessen Benutzername und Passwort geaendert werden)",
                         config.ADMIN_USERNAME, password)
+        # Zufallspasswort: bei der ersten Anmeldung eigenen Benutzernamen und eigenes Passwort waehlen
         row = conn.execute(
-            """INSERT INTO m4.users (username, password_hash, role) VALUES (%s, %s, 'admin')
+            """INSERT INTO m4.users (username, password_hash, role, must_change_password, must_change_username)
+               VALUES (%s, %s, 'admin', %s, %s)
                ON CONFLICT ((lower(username))) DO NOTHING RETURNING id""",
-            (config.ADMIN_USERNAME, security.hash_password(password)),
+            (config.ADMIN_USERNAME, security.hash_password(password), generated, generated),
         ).fetchone()
         if row is None:
             log.warning("Kein aktiver Admin, aber Benutzer '%s' existiert schon (inaktiv oder andere Rolle). "
@@ -62,12 +66,177 @@ _state = {"problem": "noch nicht geprueft"}
 _state_lock = threading.Lock()
 
 
+# Spalten, die nach dem ersten Schema dazugekommen sind. db/init/ laeuft nur auf einem leeren Volume,
+# deshalb ergaenzt M4 sie in bestehenden Datenbanken selbst (nur im eigenen Schema m4, idempotent).
+SCHEMA_UPGRADES = (
+    "ALTER TABLE m4.users ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false",
+    "ALTER TABLE m4.users ADD COLUMN IF NOT EXISTS must_change_username boolean NOT NULL DEFAULT false",
+    # Regeln je Empfaenger statt eigener Tabelle notification_rules. Alte Regeln werden uebernommen:
+    # niedrigste aktive Stufe, deren Zeitpunkt und Entwarnung fuer Gruppe und Kanal des Empfaengers.
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'm4' AND table_name = 'recipients' AND column_name = 'channel') THEN
+            ALTER TABLE m4.recipients
+                ADD COLUMN channel text,
+                ADD COLUMN min_risk_level text NOT NULL DEFAULT 'high',
+                ADD COLUMN timing text NOT NULL DEFAULT 'immediate',
+                ADD COLUMN notify_resolved boolean NOT NULL DEFAULT false;
+            -- Bisher durfte ein Empfaenger mehrere Kanaele haben: einer bleibt. Vorrang hat ein Kanal, fuer den es
+            -- eine aktive Regel gab (sonst ginge sie verloren), danach Webhook vor Telegram vor E-Mail.
+            IF to_regclass('m4.notification_rules') IS NOT NULL THEN
+                UPDATE m4.recipients r SET channel = (
+                    SELECT c.channel
+                      FROM (VALUES ('webhook', r.webhook_url, 1), ('telegram', r.telegram_chat_id, 2),
+                                   ('email', r.email, 3)) AS c(channel, address, prio)
+                     WHERE c.address IS NOT NULL
+                     ORDER BY EXISTS (SELECT 1 FROM m4.notification_rules nr
+                                       WHERE nr.is_active AND nr.group_id = r.group_id AND nr.channel = c.channel) DESC,
+                              c.prio
+                     LIMIT 1);
+            ELSE
+                UPDATE m4.recipients SET channel = CASE WHEN webhook_url IS NOT NULL THEN 'webhook'
+                                                        WHEN telegram_chat_id IS NOT NULL THEN 'telegram' ELSE 'email' END;
+            END IF;
+            UPDATE m4.recipients SET email = CASE WHEN channel = 'email' THEN email END,
+                                     telegram_chat_id = CASE WHEN channel = 'telegram' THEN telegram_chat_id END,
+                                     webhook_url = CASE WHEN channel = 'webhook' THEN webhook_url END;
+            IF to_regclass('m4.notification_rules') IS NOT NULL THEN
+                UPDATE m4.recipients r
+                   SET min_risk_level = x.min_level, timing = x.timing, notify_resolved = x.resolved
+                  FROM (SELECT group_id, channel,
+                               (array_agg(risk_level ORDER BY m4.risk_rank(risk_level)))[1] AS min_level,
+                               (array_agg(timing ORDER BY m4.risk_rank(risk_level)))[1]     AS timing,
+                               bool_or(notify_resolved)                                      AS resolved
+                          FROM m4.notification_rules WHERE is_active GROUP BY group_id, channel) x
+                 WHERE x.group_id = r.group_id AND x.channel = r.channel;
+            END IF;
+            ALTER TABLE m4.recipients
+                ALTER COLUMN channel SET NOT NULL,
+                ADD CONSTRAINT recipients_channel_check CHECK (channel IN ('email', 'telegram', 'webhook')),
+                ADD CONSTRAINT recipients_min_risk_level_check
+                    CHECK (min_risk_level IN ('critical', 'high', 'medium', 'low', 'info')),
+                ADD CONSTRAINT recipients_timing_check CHECK (timing IN ('immediate', 'daily', 'weekly')),
+                ADD CONSTRAINT recipients_channel_address CHECK (
+                    num_nonnulls(email, telegram_chat_id, webhook_url) = 1
+                    AND (channel <> 'email' OR email IS NOT NULL)
+                    AND (channel <> 'telegram' OR telegram_chat_id IS NOT NULL)
+                    AND (channel <> 'webhook' OR webhook_url IS NOT NULL));
+        END IF;
+    END $$
+    """,
+    "ALTER TABLE m4.notification_log DROP COLUMN IF EXISTS rule_id",
+    "DROP TABLE IF EXISTS m4.notification_rules",
+    # Automatische Regeln fuer den Bearbeitungsstatus (gleiche Definition wie in db/init/m4_initial.sql)
+    """
+    CREATE TABLE IF NOT EXISTS m4.status_rules (
+        id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        name           text        NOT NULL CHECK (btrim(name) <> ''),
+        is_active      boolean     NOT NULL DEFAULT true,
+        from_status    text        NOT NULL DEFAULT 'new'
+            CHECK (from_status IN ('new', 'open')),           -- open = new oder in_progress
+        target_status  text        NOT NULL
+            CHECK (target_status IN ('in_progress', 'done', 'irrelevant')),
+        -- Alter kalendergenau, Bezug: first_known = fruehestes belegtes Datum (m4.report_dates), report = nur diese Meldung
+        min_age_amount integer     CHECK (min_age_amount > 0),
+        min_age_unit   text        NOT NULL DEFAULT 'days'
+            CHECK (min_age_unit IN ('days', 'weeks', 'months', 'years')),
+        age_basis      text        NOT NULL DEFAULT 'first_known'
+            CHECK (age_basis IN ('first_known', 'report')),
+        max_trust      numeric(3,2) CHECK (max_trust > 0 AND max_trust <= 1),   -- trust_score < max_trust
+        trust_labels   text[]      CHECK (trust_labels <@ ARRAY['CONFIRMED', 'UNCONFIRMED', 'CONTRADICTORY']),
+        categories     text[]      CHECK (categories <@ ARRAY['VULNERABILITY', 'ATTACK', 'OUTAGE', 'REGULATION', 'GEOPOLITICS', 'OTHER']),
+        affected       boolean,                                -- true: nur mit offenen Treffern, false: nur ohne
+        -- Wie oft n8n die Regel anwendet (always = bei jedem Lauf, alle 15 Minuten)
+        schedule       text        NOT NULL DEFAULT 'daily'
+            CHECK (schedule IN ('always', 'hourly', 'daily', 'weekly', 'monthly')),
+        last_run_at    timestamptz,
+        last_run_count integer,
+        created_by     bigint      REFERENCES m4.users (id) ON DELETE RESTRICT,
+        created_at     timestamptz NOT NULL DEFAULT now(),
+        updated_at     timestamptz NOT NULL DEFAULT now(),
+        -- Eine Regel ohne Bedingung wuerde alle Meldungen treffen
+        CONSTRAINT status_rules_condition_check
+            CHECK (num_nonnulls(min_age_amount, max_trust, trust_labels, categories, affected) >= 1)
+    );
+    """,
+    # Erste Fassung (min_age_days, ohne Zeitplan) auf Alter mit Einheit und Zeitplan umstellen
+    """
+    DO $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'm4' AND table_name = 'status_rules' AND column_name = 'min_age_days') THEN
+            ALTER TABLE m4.status_rules
+                ADD COLUMN min_age_amount integer CHECK (min_age_amount > 0),
+                ADD COLUMN min_age_unit text NOT NULL DEFAULT 'days' CHECK (min_age_unit IN ('days', 'weeks', 'months', 'years')),
+                ADD COLUMN schedule text NOT NULL DEFAULT 'always'
+                    CHECK (schedule IN ('always', 'hourly', 'daily', 'weekly', 'monthly'));
+            UPDATE m4.status_rules SET min_age_amount = min_age_days;
+            -- Entfernt auch die alte Bedingungspruefung, die min_age_days enthielt
+            ALTER TABLE m4.status_rules DROP COLUMN min_age_days;
+            ALTER TABLE m4.status_rules ALTER COLUMN schedule SET DEFAULT 'daily';
+            ALTER TABLE m4.status_rules ADD CONSTRAINT status_rules_condition_check
+                CHECK (num_nonnulls(min_age_amount, max_trust, trust_labels, categories, affected) >= 1);
+        END IF;
+    END $$
+    """,
+    # Bezugsdatum fuer das Alter (neu: fruehestes belegtes Datum) und die Sicht dafuer
+    """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS age_basis text NOT NULL DEFAULT 'first_known'
+           CHECK (age_basis IN ('first_known', 'report'))""",
+    """
+    CREATE OR REPLACE VIEW m4.report_dates AS
+    SELECT r.id AS raw_item_id,
+           r.published_at,
+           c.cve_published_at,
+           c.kev_added_at,
+           cl.cluster_first_at,
+           ev.event_start_at,
+           d.first_known_at,
+           d.first_known_source
+      FROM public.raw_items r
+      LEFT JOIN LATERAL (
+            SELECT min(cf.published_at) AS cve_published_at, min(cf.kev_date_added)::timestamptz AS kev_added_at
+              FROM public.cve_facts cf WHERE cf.cve_id = ANY (r.cve_ids)) c ON true
+      LEFT JOIN LATERAL (
+            SELECT min(o.published_at) AS cluster_first_at
+              FROM m2.cluster_members me
+              JOIN m2.cluster_members om ON om.cluster_id = me.cluster_id
+              JOIN public.raw_items o    ON o.id = om.raw_item_id
+             WHERE me.raw_item_id = r.id) cl ON true
+      LEFT JOIN LATERAL (
+            SELECT min(e.occurred_start_at) AS event_start_at
+              FROM m2.event_members em JOIN m2.events e ON e.id = em.event_id
+             WHERE em.raw_item_id = r.id) ev ON true
+      LEFT JOIN LATERAL (
+            SELECT x.at AS first_known_at, x.src AS first_known_source
+              FROM (VALUES (r.published_at, 'report'), (c.cve_published_at, 'cve'), (c.kev_added_at, 'kev'),
+                           (cl.cluster_first_at, 'cluster'), (ev.event_start_at, 'event')) AS x (at, src)
+             WHERE x.at IS NOT NULL
+             ORDER BY x.at
+             LIMIT 1) d ON true
+    """,
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'status_rules_touch_updated_at') THEN
+            CREATE TRIGGER status_rules_touch_updated_at BEFORE UPDATE ON m4.status_rules
+                FOR EACH ROW EXECUTE FUNCTION m4.touch_updated_at();
+        END IF;
+    END $$
+    """,
+)
+
+
 def prepare() -> str | None:
     """Prueft Schema und legt den Start-Admin an. None = bereit, sonst der Grund."""
     try:
         with db.connect() as conn:
             if conn.execute("SELECT to_regclass('m4.users') AS t").fetchone()["t"] is None:
                 return SCHEMA_MISSING
+            with conn.transaction():
+                for statement in SCHEMA_UPGRADES:
+                    conn.execute(statement)
             ensure_admin(conn)
     except psycopg.OperationalError:
         return DB_UNREACHABLE
@@ -101,7 +270,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="M4 Zentrale API und Benachrichtigung", lifespan=lifespan)
-for router in (auth.router, users.router, sources.router):
+for router in (auth.router, users.router, sources.router, reports.router, findings.router,
+               operations.router, notifications.router, status_rules.router):
     app.include_router(router, dependencies=[Depends(require_ready)])
 
 
