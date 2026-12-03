@@ -8,7 +8,7 @@ import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MAIN_PATH = ROOT / "m2_analysis" / "main.py"
+MAIN_PATH = ROOT / "app" / "main.py"
 SOURCE = MAIN_PATH.read_text(encoding="utf-8")
 
 
@@ -91,13 +91,13 @@ def test_processing_refreshes_old_scores():
 
 
 def test_dependencies_include_http_and_postgresql_drivers():
-    req = (ROOT / "m2_analysis" / "requirements.txt").read_text()
+    req = (ROOT / "requirements.txt").read_text()
     assert "httpx" in req
     assert "psycopg[binary]" in req
 
 
 def test_sql_migration_is_idempotent():
-    migration = (ROOT / "db" / "migrations" / "m2_processing_failures.sql").read_text()
+    migration = (ROOT.parent / "db" / "migrations" / "m2_processing_failures.sql").read_text()
     assert "CREATE TABLE IF NOT EXISTS m2.processing_failures" in migration
     assert "REFERENCES public.raw_items(id)" in migration
     assert "DROP TABLE" not in migration

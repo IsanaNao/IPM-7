@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 import unittest
 
-CODE = Path(__file__).resolve().parents[1] / 'm2_analysis' / 'main.py'
+CODE = Path(__file__).resolve().parents[1] / 'app' / 'main.py'
 NAMES = {'canonical_comparison', 'claim_value_text', 'find_relations_and_score',
          'save_timeline_entry', 'text_hash', 'vector_literal', 'cleaned_entities',
          'article_input_type', 'find_clusters'}

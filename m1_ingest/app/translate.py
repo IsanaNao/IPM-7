@@ -78,6 +78,12 @@ def translate_pending(limit: int | None = None) -> dict:
                     items.append({"id": r["id"], "lang": r["lang"], "title": r["title"],
                                   "title_de": title_de, "status": "done"})
                 except Exception as exc:
+                    if isinstance(exc, FetchError) and (exc.status is None or exc.status >= 500):
+                        # LibreTranslate nicht erreichbar oder ueberlastet (z. B. laedt noch Modelle): kein
+                        # Fehlversuch der Meldung, sie bleibt pending und der naechste Lauf versucht es erneut
+                        conn.rollback()
+                        log.warning("LibreTranslate nicht verfuegbar, Lauf abgebrochen: %s", exc)
+                        break
                     permanent = isinstance(exc, FetchError) and exc.status == 400
                     give_up = permanent or r["translation_attempts"] + 1 >= s.translate_max_attempts
                     conn.execute(

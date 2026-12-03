@@ -71,6 +71,23 @@ _state_lock = threading.Lock()
 SCHEMA_UPGRADES = (
     "ALTER TABLE m4.users ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false",
     "ALTER TABLE m4.users ADD COLUMN IF NOT EXISTS must_change_username boolean NOT NULL DEFAULT false",
+    # Inventarfunde ohne Meldung (db/init/m4_initial.sql): Benachrichtigungen und Status brauchen keine raw_item_id mehr
+    "ALTER TABLE m4.notification_log ALTER COLUMN raw_item_id DROP NOT NULL",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'm4' AND table_name = 'item_status' AND column_name = 'match_id') THEN
+            ALTER TABLE m4.item_status DROP CONSTRAINT item_status_pkey;
+            ALTER TABLE m4.item_status
+                ALTER COLUMN raw_item_id DROP NOT NULL,
+                ADD COLUMN id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                ADD COLUMN match_id bigint UNIQUE,
+                ADD CONSTRAINT item_status_raw_item_id_key UNIQUE (raw_item_id),
+                ADD CONSTRAINT item_status_one_target CHECK (num_nonnulls(raw_item_id, match_id) = 1);
+        END IF;
+    END $$
+    """,
     # Regeln je Empfaenger statt eigener Tabelle notification_rules. Alte Regeln werden uebernommen:
     # niedrigste aktive Stufe, deren Zeitpunkt und Entwarnung fuer Gruppe und Kanal des Empfaengers.
     """

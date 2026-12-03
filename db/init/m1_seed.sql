@@ -23,6 +23,13 @@ VALUES
         'rss', 'authority', 'fr', 0.90, true, false, 60, '{"max_items": 20}'),
     ('JPCERT/CC', 'https://www.jpcert.or.jp/english/rss/jpcert-en.rdf',
         'rss', 'authority', 'en', 0.90, true, false, 60, '{"max_items": 20}'),
+    ('CISA Advisories', 'https://www.cisa.gov/cybersecurity-advisories/all.xml',
+        'rss', 'authority', 'en', 0.90, true, true, 30, '{"max_items": 20}'),
+    -- Hersteller (Eilmeldung: is_priority, alle 5 Minuten ueber n8n)
+    ('Microsoft MSRC', 'https://api.msrc.microsoft.com/update-guide/rss',
+        'rss', 'vendor', 'en', 0.85, true, true, 30, '{"max_items": 30}'),
+    ('Cisco PSIRT', 'https://sec.cloudapps.cisco.com/security/center/psirtrss20/CiscoSecurityAdvisory.xml',
+        'rss', 'vendor', 'en', 0.85, true, true, 30, '{"max_items": 20}'),
     -- Fachpresse
     ('Heise Security', 'https://www.heise.de/security/rss/news-atom.xml',
         'rss', 'press', 'de', 0.60, false, false, 30, '{"max_items": 20}'),
@@ -34,5 +41,7 @@ VALUES
     ('Mastodon #cve', 'https://mastodon.social/tags/cve.rss',
         'rss', 'social', 'en', 0.20, false, false, 30, '{"max_items": 20}'),
     ('Mastodon #cybersecurity', 'https://mastodon.social/tags/cybersecurity.rss',
-        'rss', 'social', 'en', 0.20, false, false, 30, '{"max_items": 20}')
+        'rss', 'social', 'en', 0.20, false, false, 30, '{"max_items": 20}'),
+    ('Hacker News (CVE)', 'https://hnrss.org/newest?q=CVE&points=20',
+        'rss', 'social', 'en', 0.30, false, false, 30, '{"max_items": 20}')
 ON CONFLICT (name) DO NOTHING;

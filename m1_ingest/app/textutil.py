@@ -5,7 +5,7 @@ import unicodedata
 from html import unescape
 from html.parser import HTMLParser
 
-from langdetect import DetectorFactory, detect
+from langdetect import DetectorFactory, detect_langs
 from langdetect.lang_detect_exception import LangDetectException
 
 DetectorFactory.seed = 0
@@ -70,11 +70,23 @@ def valid_lang(code: str | None) -> str | None:
 
 
 def detect_language(title: str, body: str, fallback: str | None = None) -> str | None:
-    """Erkennt die Sprache; bei zu wenig Text gilt die Sprache der Quelle (oder None)."""
+    """Erkennt die Sprache; bei zu wenig Text gilt die Sprache der Quelle (oder None).
+
+    Kurze technische Texte (Produktnamen, Versionen, CVE-Nummern) erkennt langdetect oft falsch,
+    z. B. deutsche BSI-Meldungen als Daenisch. Hat die Quelle eine Sprache, gilt deshalb diese, ausser
+    die Erkennung ist sich sehr sicher und haelt die Quellsprache fuer praktisch ausgeschlossen
+    (z. B. ein spanischer Beitrag in einem englischen Mastodon-Feed)."""
+    source_lang = valid_lang(fallback)
     sample = f"{title}\n{body}"[:1500].strip()
-    if len(sample) >= 20:
-        try:
-            return valid_lang(detect(sample))
-        except LangDetectException:
-            pass
-    return valid_lang(fallback)
+    if len(sample) < 20:
+        return source_lang
+    try:
+        candidates = detect_langs(sample)
+    except LangDetectException:
+        return source_lang
+    top = candidates[0]
+    if source_lang:
+        source_prob = next((c.prob for c in candidates if c.lang == source_lang.split("-")[0]), 0.0)
+        if top.prob < 0.95 or source_prob >= 0.05:
+            return source_lang
+    return valid_lang(top.lang)

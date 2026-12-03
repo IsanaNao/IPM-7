@@ -29,3 +29,16 @@ def test_detect_language():
                            "Attackers can execute arbitrary code remotely.") == "en"
     assert detect_language("Hi", "", fallback="FR") == "fr"
     assert detect_language("Hi", "", fallback="nonsense!") is None
+
+
+def test_source_language_wins_for_short_technical_text():
+    # langdetect haelt solche BSI-Titel ohne Quellsprache gern fuer Daenisch
+    title = "[NEU] [hoch] Shibboleth Identity Provider: Mehrere Schwachstellen"
+    assert detect_language(title, "", fallback="de") == "de"
+    assert detect_language("Security Alert: Microsoft Releases November Security Updates", "", fallback="en") == "en"
+
+
+def test_clearly_other_language_beats_source_language():
+    text = ("Los atacantes están explotando activamente una vulnerabilidad crítica en el servidor, "
+            "por lo que se recomienda instalar la actualización de seguridad lo antes posible.")
+    assert detect_language(text, "", fallback="en") == "es"

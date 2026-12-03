@@ -339,7 +339,15 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
         if fp == m["current_fp"] and m["id"] not in force:
             continue
         branch = "vendor_exposure" if m["match_method"] == "vendor_exposure" else "cve"
-        r = score_vendor(inp, policy, now) if branch == "vendor_exposure" else score(inp, policy, now, m["match_method"])
+        def score_at(t):
+            return score_vendor(inp, policy, t) if branch == "vendor_exposure" else score(inp, policy, t, m["match_method"])
+        r = score_at(now)
+        # Die Frist zaehlt ab dem Zeitpunkt, an dem der Treffer diese Stufe erstmals erreicht hat. Sonst schiebt jede
+        # Neubewertung (z. B. bei neuem EPSS-Wert) die Frist eines kritischen Treffers weiter nach hinten.
+        since = conn.execute("SELECT min(assessed_at) AS t FROM m3.risk_assessments WHERE match_id = %s AND risk_level = %s",
+                             (m["id"], r.risk_level)).fetchone()["t"]
+        if since is not None and since < now:
+            r = score_at(since)
         checks = recommend.manual_checks(version_status=m["version_status"], match_method=m["match_method"],
                                          is_direct=m["is_direct"], trust_label=item["trust_label"],
                                          cvss_score=inp.cvss_score, kev_listed=inp.kev_listed,

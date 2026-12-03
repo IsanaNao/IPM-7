@@ -28,17 +28,25 @@ RETRY_WAIT = 30
 MIRROR_LOCK_ID = 41001002   # nur ein Vollimport gleichzeitig (Start von M1 und Handaufruf)
 
 
-def resume_point(last_state: dict | None) -> tuple[int, str | None]:
-    """(startIndex, Startzeitpunkt) aus dem letzten Vollimport; (0, None) = neu beginnen."""
-    if last_state and "mirror_index" in last_state:
-        return int(last_state["mirror_index"]), last_state.get("mirror_started")
-    return 0, None
+def resume_point(last_state: dict | None) -> tuple[int | None, int, str | None]:
+    """(Ende, Untergrenze, Startzeitpunkt) des laufenden Vollimports.
+
+    Der Import geht von der neuesten Seite rueckwaerts bis zur Untergrenze, damit aktuelle CVEs zuerst da sind.
+    Ende None = beim Gesamtbestand beginnen. Ein Stand der frueheren, vorwaerts laufenden Fassung
+    (mirror_index) bleibt gueltig: alles unterhalb davon ist schon geladen und wird zur Untergrenze."""
+    if not last_state:
+        return None, 0, None
+    if "mirror_end" in last_state:
+        return int(last_state["mirror_end"]), int(last_state.get("mirror_floor", 0)), last_state.get("mirror_started")
+    if "mirror_index" in last_state:
+        return None, int(last_state["mirror_index"]), last_state.get("mirror_started")
+    return None, 0, None
 
 
-def _get_page(get, index: int) -> dict:
+def _get_page(get, index: int, size: int = PAGE_SIZE) -> dict:
     for attempt in range(1, PAGE_RETRIES + 1):
         try:
-            return get(f"resultsPerPage={PAGE_SIZE}&startIndex={index}")
+            return get(f"resultsPerPage={size}&startIndex={index}")
         except (FetchError, ValueError) as exc:      # ValueError: abgeschnittene JSON-Antwort
             if attempt == PAGE_RETRIES:
                 raise
@@ -55,42 +63,56 @@ def mirror(conn, source: dict, get, max_pages: int | None = None) -> bool:
     """True, wenn der Bestand vollstaendig ist."""
     row = conn.execute(
         "SELECT fetch_state FROM fetch_runs WHERE source_id = %s "
-        "AND (fetch_state->>'mirror_index' IS NOT NULL OR fetch_state->>'mirror' IS NOT NULL) "
+        "AND (fetch_state->>'mirror_end' IS NOT NULL OR fetch_state->>'mirror_index' IS NOT NULL "
+        "     OR fetch_state->>'mirror' IS NOT NULL) "
         "ORDER BY started_at DESC LIMIT 1", (source["id"],)).fetchone()
-    index, started = resume_point(row["fetch_state"] if row else None)
+    end, floor, started = resume_point(row["fetch_state"] if row else None)
     started = started or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    state = {"mirror_index": index, "mirror_started": started}
+    total = int(_get_page(get, 0, 1)["totalResults"])
+    if end is None:
+        end = total
+        # Zuerst alle CVEs aus CISA KEV (eine bis zwei Seiten): die wichtigsten Funde stehen dann nach Minuten fest,
+        # auch wenn der Rest des Bestands noch laedt
+        kev = 0
+        for vulns in nvd._paged(get, "hasKev", PAGE_SIZE):
+            _wait_for_facts_lock(conn)
+            try:
+                kev += nvd._store(conn, vulns)
+            finally:
+                facts.unlock(conn)
+        log.info("KEV-CVEs vorab geladen: %s", kev)
+    else:
+        log.info("Setze Vollimport fort: noch %s CVEs", end - floor)
+
+    def state() -> Jsonb:
+        return Jsonb({"mirror_end": end, "mirror_floor": floor, "mirror_started": started})
+
     run_id = conn.execute(
         "INSERT INTO fetch_runs (source_id, scope, fetch_state) VALUES (%s, 'manual', %s) RETURNING id",
-        (source["id"], Jsonb(state))).fetchone()["id"]
+        (source["id"], state())).fetchone()["id"]
     conn.commit()
-    if index:
-        log.info("Setze Vollimport bei %s fort", index)
 
     pages = stored = 0
     began = time.monotonic()
     try:
-        total = None
-        while total is None or index < total:
+        while end > floor:
             if max_pages is not None and pages >= max_pages:
                 raise KeyboardInterrupt(f"nach {pages} Seiten angehalten")
-            data = _get_page(get, index)
-            total = int(data["totalResults"])
-            vulns = data.get("vulnerabilities", [])
-            if not vulns:
-                break
-            _wait_for_facts_lock(conn)                  # nur beim Speichern, andere Faktenquellen laufen dazwischen
-            try:
-                stored += nvd._store(conn, vulns)       # speichert die Seite (commit)
-            finally:
-                facts.unlock(conn)
-            index += len(vulns)
+            first = max(floor, end - PAGE_SIZE)
+            vulns = _get_page(get, first, end - first).get("vulnerabilities", [])
+            if vulns:
+                _wait_for_facts_lock(conn)              # nur beim Speichern, andere Faktenquellen laufen dazwischen
+                try:
+                    stored += nvd._store(conn, vulns)   # speichert die Seite (commit)
+                finally:
+                    facts.unlock(conn)
+            end = first
             pages += 1
-            conn.execute(
-                "UPDATE fetch_runs SET items_seen = %s, items_new = %s, fetch_state = %s WHERE id = %s",
-                (stored, stored, Jsonb({"mirror_index": index, "mirror_started": started}), run_id))
+            conn.execute("UPDATE fetch_runs SET items_seen = %s, items_new = %s, fetch_state = %s WHERE id = %s",
+                         (stored, stored, state(), run_id))
             conn.commit()
-            log.info("%s / %s CVEs (%.0f %%), %.0f s", index, total, 100 * index / max(total, 1),
+            done = total - end + floor
+            log.info("%s / %s CVEs (%.0f %%, neueste zuerst), %.0f s", done, total, 100 * done / max(total, 1),
                      time.monotonic() - began)
     except BaseException as exc:                        # auch Strg+C: Fortschritt bleibt erhalten
         conn.rollback()
@@ -98,7 +120,7 @@ def mirror(conn, source: dict, get, max_pages: int | None = None) -> bool:
             "UPDATE fetch_runs SET status = 'failed', finished_at = now(), error_message = %s WHERE id = %s",
             (f"Vollimport unterbrochen: {type(exc).__name__}: {exc}"[:1000], run_id))
         conn.commit()
-        log.warning("Unterbrochen bei %s: %s. Derselbe Befehl setzt dort fort.", index, exc)
+        log.warning("Unterbrochen, noch %s CVEs: %s. Derselbe Befehl setzt dort fort.", end - floor, exc)
         return False
 
     # Ab dem Startzeitpunkt uebernimmt der inkrementelle Abruf
