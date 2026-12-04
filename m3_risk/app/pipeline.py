@@ -228,7 +228,7 @@ def reconcile_matches(conn, raw_item_id: int | None, candidates: dict[tuple[int,
 
 # ---------------------------------------------------------------- Bewerten und belegen
 
-def _evidence(conn, assessment_id: int, item, m, fact) -> None:
+def _evidence(conn, assessment_id: int, item, m, fact, trust: tuple[float, str] | None = None) -> None:
     rows = []
     if item["id"] is not None:
         rows.append(("report", f"Meldung: {item['title']}", "raw_item", item["id"], item["url"], None))
@@ -240,6 +240,9 @@ def _evidence(conn, assessment_id: int, item, m, fact) -> None:
                  f"aus dem Internet erreichbar: {'ja' if m['internet_exposed'] else 'nein'}", "inventory", None, None,
                  {"asset_id": m["asset_id"], "component_id": m["component_id"]}))
     rows += _fact_evidence(m, fact)
+    if item["id"] is None and trust is not None:
+        rows.append(("trust", f"Kein Meldungsbezug: Glaubwürdigkeit aus dem Vertrauensgewicht der Quelle "
+                     f"{trust[1]} ({trust[0]:.2f})", "cve_fact", None, None, {"table": "public.sources"}))
     if item["trust_label"]:
         rows.append(("trust", f"Glaubwürdigkeit der Meldung laut M2: {item['trust_label']} ({float(item['trust_score']):.2f})",
                      "m2_analysis", item["id"], None, {"table": "m2.trust_scores"}))
@@ -300,7 +303,22 @@ def _fact_evidence(m, fact) -> list[tuple]:
     return rows
 
 
-def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force: set[int] = frozenset()) -> int:
+def _inventory_trust(m, fact, source_trust: dict[str, tuple[float, str]]) -> tuple[float, str] | None:
+    """Inventarfunde haben keine Meldung und damit keinen M2-Wert. Stattdessen zaehlt das Vertrauensgewicht der
+    Quelle, aus der die Aussage stammt (KEV vor NVD/OSV), sonst stuende die Glaubwuerdigkeit immer auf 0."""
+    if fact and fact["kev_listed"] and "cisa_kev" in source_trust:
+        return source_trust["cisa_kev"]
+    return source_trust.get("nvd" if m["match_method"].startswith("cpe_") else "osv")
+
+
+def load_source_trust(conn) -> dict[str, tuple[float, str]]:
+    return {r["connector"]: (float(r["trust_weight"]), r["name"]) for r in conn.execute(
+        "SELECT DISTINCT ON (connector) connector, name, trust_weight FROM public.sources "
+        "WHERE connector IN ('nvd', 'cisa_kev', 'osv') AND status = 'active' ORDER BY connector, trust_weight DESC")}
+
+
+def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force: set[int] = frozenset(),
+                   source_trust: dict[str, tuple[float, str]] | None = None) -> int:
     """Bewertet alle offenen Treffer der Meldung. Neue Zeile nur, wenn sich Eingaben geaendert haben
     oder der Treffer wieder geoeffnet wurde (neue ID -> M4 benachrichtigt erneut)."""
     created = 0
@@ -320,6 +338,7 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
     """, params).fetchall()
     for m in matches:
         fact = facts.get(m["cve_id"])
+        trust = _inventory_trust(m, fact, source_trust) if item["id"] is None and source_trust else None
         inp = RiskInput(
             cvss_score=_f(fact["cvss_score"]) if fact else None,
             kev_listed=fact["kev_listed"] if fact else None,
@@ -327,7 +346,7 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
             epss_score=_f(fact["epss_score"]) if fact else None,
             asset_criticality=m["criticality"],
             internet_exposed=m["internet_exposed"],
-            trust_score=_f(item["trust_score"]),
+            trust_score=trust[0] if trust else _f(item["trust_score"]),
             match_confidence=float(m["confidence"]),
             version_status=m["version_status"],
             attack_reported=m["cve_id"] is None and item["category"] == "ATTACK",
@@ -366,7 +385,7 @@ def assess_matches(conn, item, facts: dict, policy: Policy, now: datetime, force
              inp.epss_score, inp.asset_criticality, inp.internet_exposed, inp.match_confidence,
              inp.trust_score, item["trust_label"], item["category"], Jsonb(_jsonable(r.factor_breakdown)),
              Jsonb(checks), fp, now)).fetchone()["id"]
-        _evidence(conn, new_id, item, m, fact)
+        _evidence(conn, new_id, item, m, fact, trust)
         assessment = {"risk_level": r.risk_level, "score": r.score, "deadline_at": r.deadline_at,
                       "kev_listed": inp.kev_listed, "kev_due_date": inp.kev_due_date, "cvss_score": inp.cvss_score,
                       "epss_score": inp.epss_score, "trust_label": item["trust_label"]}
@@ -449,7 +468,7 @@ def scan_inventory(conn, policy: Policy, now: datetime) -> int:
     affected = {k: c for k, c in result.candidates.items() if c.version_status == "affected"}
     reopened = reconcile_matches(conn, None, affected, result.not_affected)
     facts, _ = load_cve_data(conn, sorted({c.cve_id for c in affected.values()}))
-    assess_matches(conn, INVENTORY_ITEM, facts, policy, now, force=reopened)
+    assess_matches(conn, INVENTORY_ITEM, facts, policy, now, force=reopened, source_trust=load_source_trust(conn))
     return conn.execute(
         "SELECT count(*) AS n FROM m3.matches WHERE raw_item_id IS NULL AND status = 'open'").fetchone()["n"]
 

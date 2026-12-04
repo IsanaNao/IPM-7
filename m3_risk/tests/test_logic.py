@@ -277,3 +277,26 @@ def test_parse_cyclonedx_fixture():
 def test_parse_cyclonedx_rejects_invalid(data):
     with pytest.raises(sbom.SbomError):
         sbom.parse_cyclonedx(data)
+
+
+# ---------------------------------------------------------------- Glaubwuerdigkeit von Inventarfunden
+
+SOURCE_TRUST = {"cisa_kev": (0.95, "CISA KEV"), "nvd": (0.9, "NVD"), "osv": (0.8, "OSV")}
+
+
+@pytest.mark.parametrize("method, kev, expected", [
+    ("cpe_version", True, "cisa_kev"),
+    ("cpe_version", False, "nvd"),
+    ("cpe_product_only", None, "nvd"),
+    ("purl_version", False, "osv"),
+    ("purl_version", True, "cisa_kev"),
+])
+def test_inventory_trust_uses_source_weight(method, kev, expected):
+    from app.pipeline import _inventory_trust
+    fact = None if kev is None else {"kev_listed": kev}
+    assert _inventory_trust({"match_method": method}, fact, SOURCE_TRUST) == SOURCE_TRUST[expected]
+
+
+def test_inventory_trust_missing_source_stays_unknown():
+    from app.pipeline import _inventory_trust
+    assert _inventory_trust({"match_method": "cpe_version"}, {"kev_listed": True}, {"osv": (0.8, "OSV")}) is None

@@ -90,6 +90,8 @@ services:
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"   # Workflows lesen die Schluessel per $env
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-webhook-secret}
+      N8N_SECURE_COOKIE: "false"
+      N8N_DISABLE_HTTPS: "true"
     volumes:
       - n8n_data:/home/node/.n8n
       - ./n8n/workflows:/workflows:ro
