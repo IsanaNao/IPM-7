@@ -77,7 +77,7 @@ services:
       - lt_models:/home/libretranslate/.local
 
   n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
+    image: docker.io/n8nio/n8n:latest
     restart: unless-stopped
     # n8n/init.sh legt die Ollama-Zugangsdaten aus OLLAMA_URL an und startet danach n8n
     entrypoint: ["tini", "--", "/bin/sh", "/init/init.sh"]
