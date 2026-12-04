@@ -15,6 +15,7 @@ from .textutil import content_hash, detect_language, extract_cve_ids
 log = logging.getLogger("m1.ingest")
 
 MAX_LISTED = 50   # so viele neue Meldungen je Quelle stehen in der Antwort
+RETRY_FAILED_MINUTES = 15
 _active: set[int] = set()
 # Diese Connectors schreiben dieselben Zeilen in cve_facts: nie gleichzeitig (sonst Deadlocks)
 FACT_CONNECTORS = {"cisa_kev", "nvd", "epss", "osv"}
@@ -172,10 +173,14 @@ def _sources(where: str, params: tuple = ()) -> list[dict]:
 
 
 def run_due() -> list[dict]:
-    """Regulaerer Lauf: aktive Quellen, deren letzter Abruf laenger als ihr Intervall her ist."""
+    """Regulaerer Lauf: aktive Quellen, deren letzter Abruf laenger als ihr Intervall her ist.
+    Ein fehlgeschlagener Abruf sperrt nur RETRY_FAILED_MINUTES, sonst wartete z. B. EPSS (Intervall 1 Tag)
+    nach einem Abbruch durch Neustart einen ganzen Tag."""
     due = _sources("""AND NOT EXISTS (
         SELECT 1 FROM fetch_runs r WHERE r.source_id = sources.id
-          AND r.started_at > now() - make_interval(mins => sources.fetch_interval_minutes))""")
+          AND r.started_at > now() - make_interval(mins => CASE WHEN r.status = 'failed'
+              THEN LEAST(sources.fetch_interval_minutes, %s) ELSE sources.fetch_interval_minutes END))""",
+                   (RETRY_FAILED_MINUTES,))
     return [run_source(s, "regular") for s in due]
 
 
