@@ -226,3 +226,59 @@ def test_cpe_suggest(client, token):
     assert r.json()["items"][0]["cpe23"] == f"cpe:2.3:o:notifyvendor{N}:notifyos{N}:*:*:*:*:*:*:*:*"
     r = client.get("/api/cpe/suggest", params={"q": f"notifyvendor{N} notifyos"}, headers=token)
     assert r.json()["items"][0]["product"] == f"notifyos{N}"
+
+
+# ---------------------------------------------------------------- Zustaendigkeit und geloeschte Empfaenger
+
+def reopen(data, level: str, score: int) -> None:
+    """Treffer wieder oeffnen, neu bewerten und das Protokoll leeren: gilt als noch nie gemeldet."""
+    data["q"]("""UPDATE m3.matches SET status = 'open', resolved_at = NULL, resolved_reason = NULL WHERE id = %s""",
+              data["match"])
+    add_assessment(data["q"], data["match"], level, score)
+    data["q"]("DELETE FROM m4.notification_log WHERE match_id = %s", data["match"])
+
+
+def test_scope_limits_who_is_notified(client, data, hook):
+    reopen(data, "critical", 91)
+    data["q"]("UPDATE m4.recipients SET notify_resolved = false, scope_asset_types = '{vpn_gateway}' WHERE id = %s",
+              data["recipient"])
+    before = len(ours(hook))
+    client.post("/notify", headers=KEY)
+    assert len(ours(hook)) == before and log_rows(data) == []        # Firewall gehoert nicht zu "VPN-Gateways"
+    data["q"]("UPDATE m4.recipients SET scope_asset_types = '{firewall}' WHERE id = %s", data["recipient"])
+    client.post("/notify", headers=KEY)
+    assert len(ours(hook)) == before + 1 and [r["status"] for r in log_rows(data)] == ["sent"]
+    # Einzelnes System (asset_key) statt Systemart
+    data["q"]("DELETE FROM m4.notification_log WHERE match_id = %s", data["match"])
+    data["q"]("UPDATE m4.recipients SET scope_asset_types = NULL, scope_asset_keys = %s WHERE id = %s",
+              [f"m4-notify-fw-{N}"], data["recipient"])
+    client.post("/notify", headers=KEY)
+    assert len(ours(hook)) == before + 2
+
+
+def test_queued_entry_skipped_when_no_longer_responsible(client, data, hook):
+    reopen(data, "critical", 92)
+    data["q"]("UPDATE m4.recipients SET timing = 'weekly', scope_asset_keys = NULL WHERE id = %s", data["recipient"])
+    client.post("/notify", headers=KEY)
+    assert [r["status"] for r in log_rows(data)] == ["queued"]        # Sammelnachricht wartet auf ihren Termin
+    data["q"]("UPDATE m4.recipients SET scope_owner_teams = '{Anderes Team}' WHERE id = %s", data["recipient"])
+    client.post("/notify", headers=KEY)
+    [row] = log_rows(data)
+    assert row["status"] == "skipped" and row["error_message"] == "Empfaenger nicht mehr zustaendig"
+    data["q"]("UPDATE m4.recipients SET timing = 'immediate', scope_owner_teams = NULL WHERE id = %s", data["recipient"])
+
+
+def test_queued_entry_of_deleted_recipient_is_skipped(client, token, data):
+    group = data["q"]("SELECT id FROM m4.recipient_groups WHERE audience = 'it_security'")["id"]
+    other = data["q"]("""INSERT INTO m4.recipients (group_id, name, channel, webhook_url, timing, min_risk_level)
+                         VALUES (%s, %s, 'webhook', %s, 'weekly', 'low') RETURNING id""",
+                      group, f"notify-weg-{N}", f"https://{HOOK_HOST}/other")["id"]
+    client.post("/notify", headers=KEY)
+    queued = data["q"]("SELECT id FROM m4.notification_log WHERE recipient_id = %s AND status = 'queued'", other)
+    assert queued is not None
+    assert client.delete(f"/api/recipients/{other}", headers=token).status_code == 204
+    assert client.post("/notify", headers=KEY).status_code == 200    # kein Absturz durch recipient_id NULL
+    row = data["q"]("SELECT status, error_message, recipient_id FROM m4.notification_log WHERE id = %s", queued["id"])
+    assert row == {"status": "skipped", "error_message": "Empfaenger geloescht", "recipient_id": None}
+    log = client.get("/api/notification-log", params={"status": "skipped"}, headers=token).json()["items"]
+    assert any(i["recipient_name"] == "geloeschter Empfaenger" for i in log)   # bleibt im Protokoll sichtbar
