@@ -41,6 +41,21 @@ SMTP_FROM = os.getenv("SMTP_FROM", "") or SMTP_USER
 SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").lower() not in ("false", "0", "no")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 
+# /notify: Links in Nachrichten zeigen auf die Weboberflaeche unter dieser Adresse
+PUBLIC_URL = os.getenv("M4_PUBLIC_URL", "http://localhost:8080").rstrip("/")
+# Sammelnachrichten (timing daily/weekly): Uhrzeit und Wochentag (0 = Montag) in dieser Zeitzone
+NOTIFY_TIMEZONE = os.getenv("M4_NOTIFY_TIMEZONE", "Europe/Berlin")
+DIGEST_HOUR = min(23, max(0, int(os.getenv("M4_DIGEST_HOUR", "7"))))
+DIGEST_WEEKDAY = min(6, max(0, int(os.getenv("M4_DIGEST_WEEKDAY", "0"))))
+# Mehr sofortige Treffer je Empfaenger und Lauf werden zu einer Nachricht gebuendelt (z. B. nach dem ersten Inventar-Import)
+NOTIFY_BUNDLE_OVER = max(1, int(os.getenv("M4_NOTIFY_BUNDLE_OVER", "3")))
+NOTIFY_MAX_ATTEMPTS = max(1, int(os.getenv("M4_NOTIFY_MAX_ATTEMPTS", "5")))
+# Entwarnungen nur fuer Treffer, die hoechstens so lange erledigt sind (sonst kaeme beim Einschalten der ganze Verlauf)
+NOTIFY_RESOLVED_MAX_AGE_DAYS = max(1, int(os.getenv("M4_NOTIFY_RESOLVED_MAX_AGE_DAYS", "7")))
+
+# CPE-Woerterbuch fuer die Inventar-Suche (m4.cpe_products), wird spaetestens nach so vielen Stunden neu aufgebaut
+CPE_REFRESH_HOURS = max(1, int(os.getenv("M4_CPE_REFRESH_HOURS", "6")))
+
 # Uploads, die M4 an M3 weiterreicht (gleiche Grenzen wie M3)
 MAX_CSV_BYTES = int(os.getenv("M4_MAX_CSV_BYTES", str(5 * 1024 * 1024)))
 MAX_SBOM_BYTES = int(os.getenv("M4_MAX_SBOM_BYTES", str(20 * 1024 * 1024)))

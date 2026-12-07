@@ -9,6 +9,7 @@ import Dashboard from './pages/Dashboard.jsx'
 import FindingDetail from './pages/FindingDetail.jsx'
 import Findings from './pages/Findings.jsx'
 import Login from './pages/Login.jsx'
+import ManagementReport from './pages/ManagementReport.jsx'
 import Notifications from './pages/Notifications.jsx'
 import ReportDetail from './pages/ReportDetail.jsx'
 import Reports from './pages/Reports.jsx'
@@ -37,6 +38,7 @@ export default function App() {
         <Route path="reports/:id" element={<ReportDetail />} />
         <Route path="findings" element={<Findings />} />
         <Route path="findings/:id" element={<FindingDetail />} />
+        <Route path="management-report" element={<ManagementReport />} />
         <Route path="assets" element={<Assets />} />
         <Route path="sources" element={<Sources />} />
         <Route path="automation" element={<RequireAuth role="admin"><Automation /></RequireAuth>} />

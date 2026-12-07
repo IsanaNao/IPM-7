@@ -1,7 +1,7 @@
 """M4 Zentrale API und Benachrichtigung.
 
 Routen fuer die Weboberflaeche liegen unter /api (nginx reicht /api/ unveraendert durch) und brauchen ein JWT.
-Interne Routen (/health, spaeter /notify fuer n8n) liegen ohne Praefix. Details: m4_api/README.md.
+Interne Routen (/health, /notify und /status-rules/run fuer n8n) liegen ohne Praefix. Details: m4_api/README.md.
 """
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import audit, config, db, security
-from .routers import auth, findings, notifications, operations, reports, sources, status_rules, users
+from .routers import (auth, findings, inventory, management, notifications, operations, reports, sources,
+                      status_rules, users)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("m4")
@@ -201,6 +202,9 @@ SCHEMA_UPGRADES = (
     # Bezugsdatum fuer das Alter (neu: fruehestes belegtes Datum) und die Sicht dafuer
     """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS age_basis text NOT NULL DEFAULT 'first_known'
            CHECK (age_basis IN ('first_known', 'report'))""",
+    # Regeln auch fuer Inventarfunde ohne Meldung (bestehende Regeln bleiben bei Meldungen)
+    """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS applies_to text NOT NULL DEFAULT 'reports'
+           CHECK (applies_to IN ('reports', 'inventory', 'all'))""",
     """
     CREATE OR REPLACE VIEW m4.report_dates AS
     SELECT r.id AS raw_item_id,
@@ -233,6 +237,33 @@ SCHEMA_UPGRADES = (
              ORDER BY x.at
              LIMIT 1) d ON true
     """,
+    # Neue Aktionen im Audit-Log: Versand (/notify) und Lagebericht
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid = 'm4.audit_log'::regclass AND conname = 'audit_log_action_check'
+                          AND pg_get_constraintdef(oid) LIKE '%send_report%') THEN
+            ALTER TABLE m4.audit_log DROP CONSTRAINT IF EXISTS audit_log_action_check;
+            ALTER TABLE m4.audit_log ADD CONSTRAINT audit_log_action_check CHECK (action IN (
+                'create', 'update', 'delete', 'import', 'login', 'login_failed', 'logout', 'password_change',
+                'run_now', 'suppress', 'unsuppress', 'test_notification', 'notify', 'send_report'));
+        END IF;
+    END $$
+    """,
+    # CPE-Woerterbuch fuer die Inventar-Suche (gleiche Definition wie in db/init/m4_initial.sql)
+    """
+    CREATE MATERIALIZED VIEW IF NOT EXISTS m4.cpe_products AS
+    SELECT vendor, product, min(split_part(cpe, ':', 3)) AS part, count(DISTINCT cve_id) AS cve_count
+      FROM public.cve_affected
+     WHERE data_source = 'nvd' AND vendor IS NOT NULL AND product IS NOT NULL
+     GROUP BY vendor, product
+    WITH NO DATA
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS cpe_products_key ON m4.cpe_products (vendor, product)",
+    "CREATE INDEX IF NOT EXISTS cpe_products_product_idx ON m4.cpe_products (product text_pattern_ops)",
+    "CREATE INDEX IF NOT EXISTS cpe_products_vendor_idx ON m4.cpe_products (vendor text_pattern_ops)",
+    "CREATE TABLE IF NOT EXISTS m4.jobs (name text PRIMARY KEY, last_run_at timestamptz, last_error text)",
     """
     DO $$
     BEGIN
@@ -288,7 +319,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="M4 Zentrale API und Benachrichtigung", lifespan=lifespan)
 for router in (auth.router, users.router, sources.router, reports.router, findings.router,
-               operations.router, notifications.router, status_rules.router):
+               operations.router, notifications.router, status_rules.router, management.router, inventory.router):
     app.include_router(router, dependencies=[Depends(require_ready)])
 
 

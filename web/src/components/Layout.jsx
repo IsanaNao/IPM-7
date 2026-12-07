@@ -12,6 +12,7 @@ const NAV = [
       { to: '/', label: 'Übersicht', end: true },
       { to: '/reports', label: 'Meldungen' },
       { to: '/findings', label: 'Betroffene Systeme' },
+      { to: '/management-report', label: 'Lagebericht' },
     ],
   },
   {

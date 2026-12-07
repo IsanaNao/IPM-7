@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api.js'
 import { useAuth } from '../auth.jsx'
@@ -79,6 +79,74 @@ function UploadForm({ title, accept, hint, path, params, children, onDone }) {
   )
 }
 
+// Schreibweise von Hersteller und Produkt wie in den NVD-CPEs, damit M3 die Software beim Abgleich erkennt
+function CpeSearch() {
+  const [query, setQuery] = useState('')
+  const [state, setState] = useState({ data: null, error: null, loading: false })
+  const [copied, setCopied] = useState(null)
+
+  useEffect(() => {
+    const q = query.trim()
+    if (q.length < 2) {
+      setState({ data: null, error: null, loading: false })
+      return undefined
+    }
+    let cancelled = false
+    setState((s) => ({ ...s, loading: true }))
+    const timer = setTimeout(() => {
+      api('/api/cpe/suggest', { params: { q } })
+        .then((data) => !cancelled && setState({ data, error: null, loading: false }))
+        .catch((error) => !cancelled && setState({ data: null, error, loading: false }))
+    }, 250)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [query])
+
+  async function copy(text) {
+    await navigator.clipboard.writeText(text)
+    setCopied(text)
+    setTimeout(() => setCopied(null), 1500)
+  }
+
+  const { data, error, loading } = state
+  return (
+    <div className="upload">
+      <h3>Schreibweise nachschlagen (CPE-Wörterbuch)</h3>
+      <p className="muted small">
+        Argos erkennt Software nur, wenn Hersteller und Produkt so geschrieben sind wie in den NVD-Daten,
+        z. B. <code>fortinet</code> / <code>fortios</code> statt „FortiGate“. Am genauesten ist die Spalte <code>cpe23</code>.
+      </p>
+      <div className="cpe-search">
+        <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Hersteller oder Produkt"
+               placeholder="Hersteller oder Produkt, z. B. fortios oder „microsoft exchange“" />
+        {loading && <span className="muted small">Suche …</span>}
+      </div>
+      <ErrorBox error={error} />
+      {data && !data.ready && (
+        <div className="alert alert-warn">Das Wörterbuch wird gerade aus den NVD-Daten aufgebaut. Bitte in einer Minute erneut suchen.</div>
+      )}
+      {data?.ready && (data.items.length === 0 ? <Empty>Nichts gefunden. Ohne Treffer hier findet auch der Abgleich nichts.</Empty> : (
+        <table className="table">
+          <thead><tr><th>Hersteller (vendor)</th><th>Produkt (product)</th><th className="num">CVEs</th><th>cpe23-Vorlage</th><th /></tr></thead>
+          <tbody>
+            {data.items.map((item) => (
+              <tr key={`${item.vendor}:${item.product}`}>
+                <td><code>{item.vendor}</code></td>
+                <td><code>{item.product}</code></td>
+                <td className="num">{item.cve_count}</td>
+                <td className="mono">{item.cpe23}</td>
+                <td className="actions">
+                  <button className="btn btn-small" onClick={() => copy(item.cpe23)}>{copied === item.cpe23 ? 'Kopiert' : 'Kopieren'}</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+      {data?.ready && data.refreshed_at && <p className="muted small">Stand des Wörterbuchs: {formatDate(data.refreshed_at)}</p>}
+    </div>
+  )
+}
+
 function Suppressions() {
   const { data, error, loading, reload } = useApi('/api/suppressions')
   const [actionError, setActionError] = useState(null)
@@ -151,6 +219,7 @@ export default function Assets() {
             </select>
             <input placeholder="Image, z. B. n8nio/n8n:1.70.0 (optional)" value={imageRef} onChange={(e) => setImageRef(e.target.value)} />
           </UploadForm>
+          <CpeSearch />
         </Card>
       )}
 

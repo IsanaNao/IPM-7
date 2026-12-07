@@ -53,9 +53,11 @@ In der Oberflaeche: Uebersicht zeigt kritische Funde, Meldungen haben Zusammenfa
 3. **Betroffene Systeme**: kritischer Fund (z. B. Firewall oder VPN-Gateway) mit Massnahme, Frist,
    Empfehlung je Zielgruppe und Belegen. Auch Funde ohne Meldung (bekannte Schwachstelle im Inventar)
 4. **Inventar**: Muster GmbH, Funde je System
+5. **Lagebericht**: Memo fuer Management und Geschaeftsfuehrung, drucken oder an die Empfaenger senden
+6. **Benachrichtigungen**: Empfaenger anlegen (z. B. Discord-Webhook), "Jetzt senden", Versandprotokoll
 
-## Noch nicht fertig (ehrlich benennen)
+## Hinweise
 
-- Versand von Benachrichtigungen (`/notify`) und Berichte/Management-Memo
-- Autovervollstaendigung im Inventar (CPE-Woerterbuch)
 - Die kritischen Beispielfunde sind aeltere KEV-CVEs: deren Fristen liegen in der Vergangenheit ("ueberfaellig")
+- Das CPE-Woerterbuch (Inventar, "Schreibweise nachschlagen") baut sich bei der ersten Suche im Hintergrund auf und ist
+  erst nach dem NVD-Import vollstaendig

@@ -373,7 +373,7 @@ kein Meldungstext im Faktenpaket, Ollama nicht erreichbar, abgelehnte Antwort ->
 | An | Frage / Hinweis |
 |---|---|
 | M4 | Inventarfunde: geklärt in #8 (`immediate_notify`, `raw_item_id` in M4 nullable). Neu: Spalte `manual_checks` in den Views anzeigen. |
-| M1 | OSV-Daten gibt es bisher nur für CVEs aus Meldungen. Damit der SBOM-Abgleich (Weg 2) auch ohne Meldung viel findet, bräuchte es OSV-Daten für die Pakete aus den SBOMs (z. B. OSV-Batch-Abfrage je purl). |
+| M1 | Erledigt: M1 fragt OSV zusätzlich je purl aus `m3.sbom_components` ab (nur lesend, Connector `osv`), der SBOM-Abgleich (Weg 2) findet damit auch Lücken ohne Meldung. |
 | M2 | Hinweis: Ältere Meldungen bekommen kein neues Trust-Score, wenn spätere Quellen sie bestätigen. M3 würde eine Aktualisierung automatisch übernehmen. |
 | M2 | Hinweis: `entities.version_text` wird bisher nicht befüllt, daher ist der Ersatzweg ohne CVE nur auf Produktebene möglich. |
 | M1 | Ab wann gibt es echte Daten? Bis dahin testet M3 mit synthetischen Daten. |

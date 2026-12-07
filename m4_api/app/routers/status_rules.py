@@ -24,12 +24,15 @@ router = APIRouter(tags=["status-rules"])
 TrustLabel = Literal["CONFIRMED", "UNCONFIRMED", "CONTRADICTORY"]
 Category = Literal["VULNERABILITY", "ATTACK", "OUTAGE", "REGULATION", "GEOPOLITICS", "OTHER"]
 ADVISORY_LOCK_ID = 42004005
-RULE_COLUMNS = """id, name, is_active, from_status, target_status, min_age_amount, min_age_unit, age_basis, max_trust, trust_labels,
-                  categories, affected, schedule, last_run_at, last_run_count, created_at, updated_at"""
+RULE_COLUMNS = """id, name, is_active, applies_to, from_status, target_status, min_age_amount, min_age_unit, age_basis, max_trust,
+                  trust_labels, categories, affected, schedule, last_run_at, last_run_count, created_at, updated_at"""
 CONDITIONS = ("min_age_amount", "max_trust", "trust_labels", "categories", "affected")
 AgeUnit = Literal["days", "weeks", "months", "years"]
 AgeBasis = Literal["first_known", "report"]
 Schedule = Literal["always", "hourly", "daily", "weekly", "monthly"]
+# reports: Meldungen (Standard), inventory: Inventarfunde ohne Meldung, all: beides.
+# Treffer zu einer Meldung teilen deren Status und werden immer ueber die Meldung erfasst.
+AppliesTo = Literal["reports", "inventory", "all"]
 # Faellig, wenn der letzte Lauf so lange her ist (always: bei jedem Lauf von n8n, alle 15 Minuten).
 # Etwas Spielraum, damit ein taeglicher Lauf nicht wegen weniger Sekunden um 15 Minuten rutscht.
 SCHEDULE_INTERVAL = {"always": None, "hourly": "55 minutes", "daily": "23 hours 50 minutes",
@@ -39,6 +42,7 @@ SCHEDULE_INTERVAL = {"always": None, "hourly": "55 minutes", "daily": "23 hours 
 class RuleIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     is_active: bool = True
+    applies_to: AppliesTo = "reports"
     from_status: Literal["new", "open"] = "new"
     target_status: Literal["in_progress", "done", "irrelevant"]
     min_age_amount: int | None = Field(default=None, gt=0, le=3650)
@@ -66,6 +70,7 @@ class RuleUpdate(BaseModel):
     """Teilaenderung; fehlende Felder bleiben, null leert eine Bedingung."""
     name: str | None = Field(default=None, min_length=1, max_length=200)
     is_active: bool | None = None
+    applies_to: AppliesTo | None = None
     from_status: Literal["new", "open"] | None = None
     target_status: Literal["in_progress", "done", "irrelevant"] | None = None
     min_age_amount: int | None = Field(default=None, gt=0, le=3650)
@@ -78,24 +83,32 @@ class RuleUpdate(BaseModel):
     schedule: Schedule | None = None
 
 
+def _status_conditions(rule: dict, column: str) -> tuple[list[str], dict]:
+    where = [f"coalesce({column}, 'new') <> %(target)s"]
+    if rule["from_status"] == "open":
+        where.append(f"coalesce({column}, 'new') IN ('new', 'in_progress')")
+    else:
+        where.append(f"coalesce({column}, 'new') = 'new'")
+    return where, {"target": rule["target_status"]}
+
+
+def _age_condition(rule: dict, column: str, params: dict) -> str:
+    unit = rule.get("min_age_unit") or "days"
+    amount = int(rule["min_age_amount"])
+    days, months = {"days": (amount, 0), "weeks": (amount * 7, 0), "months": (0, amount), "years": (0, amount * 12)}[unit]
+    params.update(age_days=days, age_months=months)
+    return f"{column} < now() - make_interval(months => %(age_months)s, days => %(age_days)s)"
+
+
 def _matching_query(rule: dict) -> tuple[str, dict]:
     """SELECT der Meldungen, die die Regel jetzt aendern wuerde."""
-    where = ["coalesce(st.status, 'new') <> %(target)s"]
-    params: dict = {"target": rule["target_status"]}
-    if rule["from_status"] == "open":
-        where.append("coalesce(st.status, 'new') IN ('new', 'in_progress')")
-    else:
-        where.append("coalesce(st.status, 'new') = 'new'")
+    where, params = _status_conditions(rule, "st.status")
     if rule.get("min_age_amount"):
         # first_known: fruehestes belegtes Datum (Meldung, CVE, KEV, fruehere Meldungen, Ereignisbeginn; m4.report_dates).
         # report: nur die Veroeffentlichung dieser Meldung. Der Abrufzeitpunkt zaehlt nie;
         # ohne bekanntes Datum trifft die Bedingung nicht zu.
         column = "rd.published_at" if rule.get("age_basis") == "report" else "rd.first_known_at"
-        unit = rule.get("min_age_unit") or "days"
-        amount = int(rule["min_age_amount"])
-        days, months = {"days": (amount, 0), "weeks": (amount * 7, 0), "months": (0, amount), "years": (0, amount * 12)}[unit]
-        where.append(f"{column} < now() - make_interval(months => %(age_months)s, days => %(age_days)s)")
-        params.update(age_days=days, age_months=months)
+        where.append(_age_condition(rule, column, params))
     if rule.get("max_trust") is not None:
         # Noch nicht bewertete Meldungen (kein Trust-Score) treffen nicht zu
         where.append("ts.trust_score < %(max_trust)s")
@@ -121,18 +134,70 @@ def _matching_query(rule: dict) -> tuple[str, dict]:
     return sql, params
 
 
-def apply_rule(conn: psycopg.Connection, rule: dict) -> list[int]:
-    """Setzt den Zielstatus. Eine vorhandene Notiz bleibt erhalten, der Hinweis auf die Regel kommt dazu."""
-    sql, params = _matching_query(rule)
-    params["note"] = f"Automatisch: Regel „{rule['name']}“"
-    rows = conn.execute(
-        f"""INSERT INTO m4.item_status (raw_item_id, status, note, updated_by)
-            SELECT m.id, %(target)s, %(note)s, NULL FROM ({sql}) m
-            ON CONFLICT (raw_item_id) DO UPDATE
-               SET status = EXCLUDED.status, updated_by = NULL,
-                   note = concat_ws(E'\\n', m4.item_status.note, EXCLUDED.note)
-            RETURNING raw_item_id""", params).fetchall()
-    return [r["raw_item_id"] for r in rows]
+def _inventory_query(rule: dict) -> tuple[str, dict]:
+    """SELECT der offenen Inventarfunde (Treffer ohne Meldung), die die Regel jetzt aendern wuerde.
+
+    Gleiche Bedingungen wie bei Meldungen: Alter ab dem fruehesten Datum der CVE (Veroeffentlichung in der NVD oder
+    Aufnahme in CISA KEV; es gibt keine Meldung, deshalb gilt das auch bei age_basis = report). Inventarfunde haben
+    keinen Trust-Score, Bedingungen zur Glaubwuerdigkeit treffen nie zu. Sie betreffen immer eigene Systeme.
+    """
+    where, params = _status_conditions(rule, "st.status")
+    where.insert(0, "f.raw_item_id IS NULL")
+    if rule.get("min_age_amount"):
+        where.append(_age_condition(rule, "d.first_known_at", params))
+    if rule.get("max_trust") is not None or rule.get("trust_labels"):
+        where.append("false")
+    if rule.get("categories"):
+        where.append("f.category = ANY(%(categories)s)")
+        params["categories"] = list(rule["categories"])
+    if rule.get("affected") is False:
+        where.append("false")
+    sql = f"""SELECT f.match_id, f.cve_id, f.asset_name, f.asset_key, f.component_name, f.risk_level, f.deadline_at,
+                     d.first_known_at, d.first_known_source, coalesce(st.status, 'new') AS status
+                FROM m3.findings_current f
+                LEFT JOIN m4.item_status st ON st.match_id = f.match_id
+                LEFT JOIN public.cve_facts cf ON cf.cve_id = f.cve_id
+                LEFT JOIN LATERAL (
+                      SELECT x.at AS first_known_at, x.src AS first_known_source
+                        FROM (VALUES (cf.published_at, 'cve'), (cf.kev_date_added::timestamptz, 'kev')) AS x (at, src)
+                       WHERE x.at IS NOT NULL ORDER BY x.at LIMIT 1) d ON true
+               WHERE {" AND ".join(where)}"""
+    return sql, params
+
+
+def _targets(rule: dict) -> tuple[bool, bool]:
+    applies_to = rule.get("applies_to") or "reports"
+    return applies_to in ("reports", "all"), applies_to in ("inventory", "all")
+
+
+def apply_rule(conn: psycopg.Connection, rule: dict) -> tuple[list[int], list[int]]:
+    """Setzt den Zielstatus. Eine vorhandene Notiz bleibt erhalten, der Hinweis auf die Regel kommt dazu.
+    Rueckgabe: (geaenderte Meldungen, geaenderte Inventarfunde)."""
+    reports, inventory = _targets(rule)
+    note = f"Automatisch: Regel „{rule['name']}“"
+    raw_ids: list[int] = []
+    match_ids: list[int] = []
+    if reports:
+        sql, params = _matching_query(rule)
+        rows = conn.execute(
+            f"""INSERT INTO m4.item_status (raw_item_id, status, note, updated_by)
+                SELECT m.id, %(target)s, %(note)s, NULL FROM ({sql}) m
+                ON CONFLICT (raw_item_id) DO UPDATE
+                   SET status = EXCLUDED.status, updated_by = NULL,
+                       note = concat_ws(E'\\n', m4.item_status.note, EXCLUDED.note)
+                RETURNING raw_item_id""", {**params, "note": note}).fetchall()
+        raw_ids = [r["raw_item_id"] for r in rows]
+    if inventory:
+        sql, params = _inventory_query(rule)
+        rows = conn.execute(
+            f"""INSERT INTO m4.item_status (match_id, status, note, updated_by)
+                SELECT m.match_id, %(target)s, %(note)s, NULL FROM ({sql}) m
+                ON CONFLICT (match_id) DO UPDATE
+                   SET status = EXCLUDED.status, updated_by = NULL,
+                       note = concat_ws(E'\\n', m4.item_status.note, EXCLUDED.note)
+                RETURNING match_id""", {**params, "note": note}).fetchall()
+        match_ids = [r["match_id"] for r in rows]
+    return raw_ids, match_ids
 
 
 def run_all(conn: psycopg.Connection, request: Request | None, user: dict | None, only_due: bool = False) -> dict:
@@ -149,14 +214,17 @@ def run_all(conn: psycopg.Connection, request: Request | None, user: dict | None
             cases = " ".join(f"WHEN '{k}' THEN interval '{v}'" for k, v in SCHEDULE_INTERVAL.items() if v)
             due = f"AND (last_run_at IS NULL OR schedule = 'always' OR last_run_at <= now() - CASE schedule {cases} END)"
         for rule in conn.execute(f"SELECT {RULE_COLUMNS} FROM m4.status_rules WHERE is_active {due} ORDER BY id").fetchall():
-            ids = apply_rule(conn, rule)
+            raw_ids, match_ids = apply_rule(conn, rule)
+            applied = len(raw_ids) + len(match_ids)
             conn.execute("UPDATE m4.status_rules SET last_run_at = now(), last_run_count = %s WHERE id = %s",
-                         (len(ids), rule["id"]))
-            if ids:
+                         (applied, rule["id"]))
+            if applied:
                 audit.write(conn, request, user, "update", "status_rule", rule["id"],
-                            {"applied": len(ids), "target_status": rule["target_status"], "raw_item_ids": ids[:100]},
+                            {"applied": applied, "target_status": rule["target_status"],
+                             "raw_item_ids": raw_ids[:100], "match_ids": match_ids[:100]},
                             username=None if user else "Regel")
-            results.append({"rule_id": rule["id"], "name": rule["name"], "applied": len(ids)})
+            results.append({"rule_id": rule["id"], "name": rule["name"], "applied": applied,
+                            "applied_reports": len(raw_ids), "applied_inventory": len(match_ids)})
     return {"rules": results, "applied": sum(r["applied"] for r in results)}
 
 
@@ -180,11 +248,21 @@ def list_rules(_: dict = Depends(require_role("admin")), conn: psycopg.Connectio
 
 @router.post("/api/status-rules/preview")
 def preview(body: RuleIn, _: dict = Depends(require_role("admin")), conn: psycopg.Connection = Depends(get_conn)) -> dict:
-    """Welche Meldungen die (noch nicht gespeicherte) Regel jetzt aendern wuerde."""
-    sql, params = _matching_query(body.model_dump())
-    total = conn.execute(f"SELECT count(*) AS n FROM ({sql}) m", params).fetchone()["n"]
-    sample = conn.execute(f"{sql} ORDER BY rd.first_known_at DESC NULLS LAST LIMIT 8", params).fetchall()
-    return {"count": total, "sample": sample}
+    """Welche Meldungen und Inventarfunde die (noch nicht gespeicherte) Regel jetzt aendern wuerde."""
+    rule = body.model_dump()
+    reports, inventory = _targets(rule)
+    result = {"count": 0, "sample": [], "inventory_count": 0, "inventory_sample": []}
+    if reports:
+        sql, params = _matching_query(rule)
+        result["count"] = conn.execute(f"SELECT count(*) AS n FROM ({sql}) m", params).fetchone()["n"]
+        result["sample"] = conn.execute(f"{sql} ORDER BY rd.first_known_at DESC NULLS LAST LIMIT 8", params).fetchall()
+    if inventory:
+        sql, params = _inventory_query(rule)
+        result["inventory_count"] = conn.execute(f"SELECT count(*) AS n FROM ({sql}) m", params).fetchone()["n"]
+        result["inventory_sample"] = conn.execute(
+            f"{sql} ORDER BY array_position(ARRAY['critical','high','medium','low','info'], f.risk_level), "
+            f"d.first_known_at DESC NULLS LAST LIMIT 8", params).fetchall()
+    return result
 
 
 @router.post("/api/status-rules", status_code=201)
@@ -204,7 +282,7 @@ def create_rule(body: RuleIn, request: Request, admin: dict = Depends(require_ro
 def update_rule(rule_id: int, body: RuleUpdate, request: Request, admin: dict = Depends(require_role("admin")),
                 conn: psycopg.Connection = Depends(get_conn)) -> dict:
     changes = body.model_dump(exclude_unset=True)
-    for required in ("name", "is_active", "from_status", "target_status", "min_age_unit", "age_basis", "schedule"):
+    for required in ("name", "is_active", "applies_to", "from_status", "target_status", "min_age_unit", "age_basis", "schedule"):
         if changes.get(required, 0) is None:
             del changes[required]
     for key in ("trust_labels", "categories"):

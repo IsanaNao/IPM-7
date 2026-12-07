@@ -14,14 +14,14 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 
-from .. import audit, senders
+from .. import audit, notify, senders
 from ..db import get_conn
-from ..deps import require_role
+from ..deps import require_internal_key, require_role
 
-router = APIRouter(prefix="/api", tags=["notifications"])
+router = APIRouter(tags=["notifications"])
 
 Audience = Literal["it_security", "management", "executive"]
 Channel = Literal["email", "telegram", "webhook"]
@@ -106,7 +106,7 @@ class RecipientUpdate(BaseModel):
         return self
 
 
-@router.get("/recipients")
+@router.get("/api/recipients")
 def list_recipients(_: dict = Depends(require_role("admin")), conn: psycopg.Connection = Depends(get_conn)) -> list[dict]:
     rows = conn.execute(
         SELECT + """ ORDER BY r.is_active DESC, array_position(ARRAY['critical','high','medium','low','info'], r.min_risk_level) DESC,
@@ -114,7 +114,7 @@ def list_recipients(_: dict = Depends(require_role("admin")), conn: psycopg.Conn
     return [_out(r) for r in rows]
 
 
-@router.post("/recipients", status_code=201)
+@router.post("/api/recipients", status_code=201)
 def create_recipient(body: RecipientIn, request: Request, admin: dict = Depends(require_role("admin")),
                      conn: psycopg.Connection = Depends(get_conn)) -> dict:
     _check_address(body.channel, body.address)
@@ -133,7 +133,7 @@ def create_recipient(body: RecipientIn, request: Request, admin: dict = Depends(
     return _out(row)
 
 
-@router.patch("/recipients/{recipient_id}")
+@router.patch("/api/recipients/{recipient_id}")
 def update_recipient(recipient_id: int, body: RecipientUpdate, request: Request,
                      admin: dict = Depends(require_role("admin")), conn: psycopg.Connection = Depends(get_conn)) -> dict:
     changes = body.model_dump(exclude_none=True)
@@ -177,7 +177,7 @@ TIMING_TEXT = {"immediate": "sofort", "daily": "taeglich gesammelt", "weekly": "
 LEVEL_TEXT = {"critical": "nur Kritisch", "high": "ab Hoch", "medium": "ab Mittel", "low": "ab Niedrig", "info": "alle Stufen"}
 
 
-@router.post("/recipients/{recipient_id}/test")
+@router.post("/api/recipients/{recipient_id}/test")
 def send_test(recipient_id: int, request: Request, admin: dict = Depends(require_role("admin")),
               conn: psycopg.Connection = Depends(get_conn)) -> dict:
     """Schickt eine Testnachricht an den Empfaenger. Enthaelt keine Inventar- oder Meldungsdaten."""
@@ -203,3 +203,60 @@ def send_test(recipient_id: int, request: Request, admin: dict = Depends(require
     if error:
         raise HTTPException(status_code=502, detail=error)
     return {"ok": True, "detail": f"Testnachricht an {row['name']} verschickt"}
+
+
+# ---------------------------------------------------------------- Versand (/notify)
+
+def _run_notify(conn: psycopg.Connection) -> dict:
+    try:
+        return notify.run(conn)
+    except notify.AlreadyRunning:
+        raise HTTPException(status_code=409, detail="Ein Versand laeuft bereits")
+
+
+@router.post("/notify", dependencies=[Depends(require_internal_key)])
+def notify_internal(conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Fuer n8n (alle 5 Minuten): neue Treffer vormerken und faellige Benachrichtigungen senden."""
+    return _run_notify(conn)
+
+
+@router.post("/api/notify/run")
+def notify_now(request: Request, admin: dict = Depends(require_role("admin")),
+               conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Wie /notify, sofort aus der Oberflaeche. Sammelnachrichten gehen trotzdem erst zu ihrem Termin."""
+    result = _run_notify(conn)
+    with conn.transaction():
+        audit.write(conn, request, admin, "notify", "notifications", details=result)
+    return result
+
+
+@router.get("/api/notification-log")
+def notification_log(status: Literal["queued", "sent", "failed", "skipped"] | None = None,
+                     recipient_id: int | None = None,
+                     limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+                     _: dict = Depends(require_role("admin")), conn: psycopg.Connection = Depends(get_conn)) -> dict:
+    """Versandprotokoll, neueste zuerst. Fehlertexte sind frei von Webhook-URLs und Tokens (senders.SendError)."""
+    where, params = ["true"], {"limit": limit, "offset": offset}
+    if status:
+        where.append("l.status = %(status)s")
+        params["status"] = status
+    if recipient_id:
+        where.append("l.recipient_id = %(recipient_id)s")
+        params["recipient_id"] = recipient_id
+    rows = conn.execute(
+        f"""SELECT l.id, l.kind, l.match_id, l.risk_level, l.channel, l.status, l.attempts, l.scheduled_for,
+                   l.next_attempt_at, l.sent_at, l.created_at, l.error_message, l.digest_id,
+                   r.id AS recipient_id, r.name AS recipient_name,
+                   f.cve_id, f.title, f.asset_name, f.asset_key, count(*) OVER () AS total
+              FROM m4.notification_log l
+              JOIN m4.recipients r ON r.id = l.recipient_id
+              LEFT JOIN m3.findings_history f ON f.match_id = l.match_id
+             WHERE {" AND ".join(where)}
+             ORDER BY coalesce(l.sent_at, l.created_at) DESC, l.id DESC
+             LIMIT %(limit)s OFFSET %(offset)s""", params).fetchall()
+    total = rows[0]["total"] if rows else 0
+    for row in rows:
+        del row["total"]
+    counts = {r["status"]: r["n"] for r in conn.execute(
+        "SELECT status, count(*) AS n FROM m4.notification_log GROUP BY status")}
+    return {"total": total, "limit": limit, "offset": offset, "counts": counts, "items": rows}

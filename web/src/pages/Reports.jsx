@@ -34,6 +34,7 @@ export default function Reports() {
   const { data, error, loading } = useApi('/api/reports', { ...filters, limit: LIMIT })
   const { data: progress } = useApi('/api/reports/progress')
   const minRiskOptions = Object.fromEntries(RISK_LEVELS.map((l) => [l, `ab ${RISK[l]}`]))
+  const showFetched = filters.sort === 'fetched' || filters.created_from || filters.created_to
 
   return (
     <>
@@ -53,8 +54,18 @@ export default function Reports() {
         <Select value={filters.category} onChange={(v) => setFilters({ category: v })} options={CATEGORY} placeholder="Alle Kategorien" />
         <Select value={filters.trust_label} onChange={(v) => setFilters({ trust_label: v })} options={TRUST} placeholder="Jede Glaubwürdigkeit" />
         <Select value={filters.status} onChange={(v) => setFilters({ status: v })} options={STATUS} placeholder="Jeder Status" />
+        {/* Erfasst = wann Argos die Meldung gespeichert hat, nicht wann sie veroeffentlicht wurde */}
+        <span className="date-range" title="Wann Argos die Meldung erfasst hat">
+          Erfasst
+          <input type="date" value={filters.created_from || ''} max={filters.created_to || undefined} aria-label="Erfasst ab"
+                 onChange={(e) => setFilters({ created_from: e.target.value })} />
+          bis
+          <input type="date" value={filters.created_to || ''} min={filters.created_from || undefined} aria-label="Erfasst bis"
+                 onChange={(e) => setFilters({ created_to: e.target.value })} />
+        </span>
         <select value={filters.sort} onChange={(e) => setFilters({ sort: e.target.value })} aria-label="Sortierung">
           <option value="newest">Neueste zuerst</option>
+          <option value="fetched">Zuletzt erfasst zuerst</option>
           <option value="risk">Höchstes Risiko zuerst</option>
           <option value="trust">Glaubwürdigste zuerst</option>
         </select>
@@ -73,6 +84,7 @@ export default function Reports() {
                 {r.summary && <p className="report-summary">{r.summary}</p>}
                 <div className="report-meta muted small">
                   {r.source_name} · {formatDate(r.published_at)}
+                  {showFetched && r.fetched_at !== r.published_at && <> · erfasst {formatDate(r.fetched_at)}</>}
                   {r.cve_ids.length > 0 && <> · {r.cve_ids.slice(0, 3).join(', ')}{r.cve_ids.length > 3 && ' …'}</>}
                 </div>
               </div>

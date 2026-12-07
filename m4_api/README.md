@@ -5,8 +5,8 @@ REST-API fuer die Weboberflaeche, Konfiguration, Benachrichtigungen, Berichte.
 > **Stand:** Anmeldung (JWT), Rollen, Benutzerverwaltung, Audit-Log, Quellenverwaltung, Meldungen (Liste, Detail),
 > betroffene Systeme, Inventaruebersicht, Bearbeitungsstatus und Startseite sind umgesetzt, dazu die Weboberflaeche (`web/`).
 > Inventar- und SBOM-Upload, Fehlalarme (beides an M3 weitergereicht), Empfaenger, Gruppen und Regeln sowie der
-> manuelle Lauf (Webhook an n8n) sind ebenfalls fertig.
-> **Folgt:** `/notify` (Versand per E-Mail, Telegram, Webhook), Berichte.
+> manuelle Lauf (Webhook an n8n) sind ebenfalls fertig, ebenso der Versand (`/notify`, E-Mail, Telegram, Webhook),
+> der Lagebericht fuer das Management und die CPE-Suche fuer das Inventar.
 
 ## Endpunkte
 
@@ -28,7 +28,7 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | POST | `/api/sources` | admin | Quelle anlegen |
 | PATCH | `/api/sources/{id}` | admin | Aendern, aktivieren, sperren (`status`). Kein Loeschen |
 | GET | `/api/dashboard` | viewer | Kennzahlen fuer die Startseite und die wichtigsten offenen Treffer |
-| GET | `/api/reports` | viewer | Meldungen. Filter: `q` (Titel, Zusammenfassung, CVE), `category`, `trust_label`, `min_risk`, `affected`, `analyzed`, `status`, `source_id`; `sort` = `newest`, `risk`, `trust`; `limit`, `offset` |
+| GET | `/api/reports` | viewer | Meldungen. Filter: `q` (Titel, Zusammenfassung, CVE), `category`, `trust_label`, `min_risk`, `affected`, `analyzed`, `status`, `source_id`, `created_from`/`created_to` (Tag, an dem Argos die Meldung erfasst hat: `raw_items.fetched_at`, UTC, `created_to` einschliesslich); `sort` = `newest`, `risk`, `trust`, `fetched` (zuletzt erfasst); `limit`, `offset` |
 | GET | `/api/reports/progress` | viewer | Wie viele Meldungen uebersetzt und von M2 analysiert sind |
 | GET | `/api/reports/{id}` | viewer | Meldung mit `dates` (erstmals bekannt), Zusammenfassung, Trust-Begruendung, Entitaeten, Cluster, Widerspruechen, CVE-Fakten, Treffern (inkl. Empfehlung und Belegen) und Status |
 | PUT | `/api/reports/{id}/status` | analyst | Bearbeitungsstatus `{"status", "note"}` |
@@ -45,10 +45,16 @@ den Header `Authorization: Bearer <token>`. Interne Routen liegen ohne Praefix.
 | GET, POST | `/api/recipients` | admin | Empfaenger mit eigener Regel: `name`, `audience`, `channel` (`email`, `telegram`, `webhook`), `address`, `webhook_format`, `min_risk_level`, `timing`, `notify_resolved`. Webhook-URL nur maskiert in Antworten |
 | PATCH | `/api/recipients/{id}` | admin | Aendern; Kanalwechsel nur mit neuer `address`; `is_active` statt Loeschen |
 | POST | `/api/recipients/{id}/test` | admin | Testnachricht senden. 502 mit verstaendlicher Meldung (ohne URL oder Token), wenn der Versand scheitert |
-| GET, POST | `/api/status-rules` | admin | Automatische Regeln: Bedingungen `min_age_amount` + `min_age_unit` (`days`, `weeks`, `months`, `years`) + `age_basis` (`first_known`, `report`), `max_trust`, `trust_labels`, `categories`, `affected`; `from_status` (`new`/`open`), `target_status`, `schedule` |
+| GET, POST | `/api/status-rules` | admin | Automatische Regeln: `applies_to` (`reports` = Meldungen, Standard; `inventory` = Inventarfunde ohne Meldung; `all`), Bedingungen `min_age_amount` + `min_age_unit` (`days`, `weeks`, `months`, `years`) + `age_basis` (`first_known`, `report`), `max_trust`, `trust_labels`, `categories`, `affected`; `from_status` (`new`/`open`), `target_status`, `schedule` |
 | PATCH, DELETE | `/api/status-rules/{id}` | admin | Aendern (null leert eine Bedingung, mindestens eine bleibt) oder loeschen |
 | POST | `/api/status-rules/preview` | admin | Welche Meldungen eine (ungespeicherte) Regel jetzt aendern wuerde: `count`, `sample` |
 | POST | `/api/status-rules/run` | admin | Alle aktiven Regeln sofort anwenden |
+| POST | `/notify` | intern | Fuer n8n (`X-API-Key`, alle 5 Minuten, `n8n/workflows/m4_notify.json`): Treffer vormerken, faellige Nachrichten senden. 409, wenn ein Versand laeuft |
+| POST | `/api/notify/run` | admin | Wie `/notify`, sofort ("Jetzt senden"). Sammelnachrichten gehen trotzdem erst zu ihrem Termin |
+| GET | `/api/notification-log?status=&recipient_id=` | admin | Versandprotokoll mit `counts` je Status. Fehlertexte ohne URL oder Token |
+| GET | `/api/management-report?days=7` | viewer | Lagebericht: Kennzahlen des Zeitraums (1-365 Tage), wichtigste Risiken, `assessment`, `memo_markdown` |
+| POST | `/api/management-report/send?days=7` | admin | Memo an alle aktiven Empfaenger der Zielgruppen Management und Geschaeftsfuehrung. 409 ohne Empfaenger |
+| GET | `/api/cpe/suggest?q=` | viewer | Hersteller/Produkt in NVD-Schreibweise mit `cve_count` und `cpe23`-Vorlage. `ready = false`, solange das Woerterbuch aufgebaut wird |
 | POST | `/status-rules/run` | intern | Fuer n8n (`X-API-Key`, alle 15 Minuten, `n8n/workflows/m4_status_rules.json`): nur Regeln, deren Zeitplan faellig ist |
 
 Rollen sind gestuft: `viewer` < `analyst` < `admin`. Eine Route fuer `analyst` erlaubt also auch Admins.
@@ -67,7 +73,8 @@ den Status der Meldung, Inventarfunde ohne Meldung haben einen eigenen.
   Ohne `ADMIN_PASSWORD` steht ein einmaliges Zufallspasswort im Log: `docker compose logs m4 | grep Startpasswort`.
 - Der letzte aktive Admin kann nicht herabgestuft oder deaktiviert werden (409).
 - **Schema-Aenderungen in bestehenden Datenbanken** nimmt M4 beim Start selbst vor (`SCHEMA_UPGRADES` in `app/main.py`,
-  nur im Schema `m4`): Spalten fuer Startpasswoerter und die Umstellung von `notification_rules` auf Regeln je Empfaenger.
+  nur im Schema `m4`): Spalten fuer Startpasswoerter, die Umstellung von `notification_rules` auf Regeln je Empfaenger,
+  die Audit-Aktionen `notify`/`send_report`, `cpe_products` und `jobs`.
   Alte Regeln werden dabei in die Empfaenger uebernommen, danach wird die Tabelle entfernt.
 - **Startpasswoerter:** Wurde der Start-Admin mit Zufallspasswort angelegt, muss er bei der ersten Anmeldung einen eigenen
   Benutzernamen und ein eigenes Passwort waehlen (`users.must_change_username`, `must_change_password`). Vom Admin angelegte
@@ -97,7 +104,7 @@ Der Workflow `n8n/workflows/m4_run_now.json` prueft das Secret (sonst 401), antw
 M1 `/fetch/due`, M1 `/translate`, M2 `/run` und M3 `/run` nacheinander auf. Ergebnis: n8n-Oberflaeche, Reiter "Executions".
 Ins Audit-Log kommen bei Importen nur Dateiname, Groesse und Zaehler, bei Empfaengern nie die Webhook-URL.
 
-**Versand** (`app/senders.py`, genutzt von der Testnachricht und spaeter von `/notify`):
+**Versand** (`app/senders.py`, genutzt von der Testnachricht, `/notify` und dem Lagebericht):
 
 | Kanal | Einrichtung in der `.env` | Format |
 |---|---|---|
@@ -107,7 +114,10 @@ Ins Audit-Log kommen bei Importen nur Dateiname, Groesse und Zaehler, bei Empfae
 
 Fehlermeldungen enthalten nie Webhook-URL oder Bot-Token. Testnachrichten enthalten keine Inventar- oder Meldungsdaten.
 
-**Automatische Regeln:** Alle gesetzten Bedingungen muessen zutreffen. Standardmaessig nur fuer Meldungen mit Status
+**Automatische Regeln:** Alle gesetzten Bedingungen muessen zutreffen. Mit `applies_to = inventory` oder `all` gelten sie
+auch fuer Inventarfunde ohne Meldung (Status in `item_status.match_id`): das Alter zaehlt dort ab der Veroeffentlichung
+der CVE oder der Aufnahme in CISA KEV (auch bei `age_basis = report`), Bedingungen zur Glaubwuerdigkeit treffen nie zu,
+`affected = false` ebenfalls nicht. Treffer zu einer Meldung folgen immer dem Status der Meldung. Standardmaessig nur fuer Meldungen mit Status
 `new`, damit Handarbeit nie ueberschrieben wird. Jede geaenderte Meldung bekommt eine Notiz mit dem Regelnamen,
 jeder Lauf einen Eintrag im Audit-Log (bis zu 100 IDs). Meldungen ohne Trust-Score treffen Bedingungen zur
 Glaubwuerdigkeit nicht. Das Alter wird kalendergenau gerechnet (Monate, Jahre), nie ab dem Abruf; Meldungen ohne
@@ -134,9 +144,11 @@ M3 wird ausschliesslich ueber die Views `m3.findings_current`, `m3.findings_hist
 | `recipients` | Empfaenger = ein Kanal mit eigener Regel: ab welcher Risikostufe, sofort/taeglich/woechentlich, Entwarnung |
 | `status_rules` | Automatische Regeln fuer den Bearbeitungsstatus von Meldungen |
 | `report_dates` (Sicht) | Seit wann der Sachverhalt einer Meldung bekannt ist (fruehestes Datum aus Meldung, CVE, KEV, Cluster, Ereignis) |
-| `notification_log` | Versandprotokoll (im Arbeitspaket `notifications`) |
+| `notification_log` | Versandprotokoll und Warteschlange fuer `/notify` |
 | `item_status` | Bearbeitungsstatus je Meldung bzw. Inventarfund (im Arbeitspaket `alert_status`) |
 | `audit_log` | Aenderungsprotokoll, nur anhaengen |
+| `cpe_products` (mat. Sicht) | Hersteller/Produkte aus NVD-CPEs fuer die Inventar-Suche |
+| `jobs` | Letzter Lauf von Hintergrundaufgaben (Neuaufbau von `cpe_products`) |
 
 **Genau einmal benachrichtigen:** M3 legt bei jeder Aenderung der Eingangswerte (z. B. neuer EPSS-Wert)
 eine neue `risk_assessment_id` an. Gemeldet wird deshalb je Treffer (`match_id`), Empfaenger und Kanal nur
@@ -155,9 +167,33 @@ Erwartet: `NOTICE:  M4 smoke test OK`.
 M3 liefert auch Funde ohne Meldung (`raw_item_id IS NULL`). `notification_log.raw_item_id` darf deshalb leer sein,
 `item_status` haengt dann an `match_id` statt an der Meldung.
 
-**Regel fuer `/notify` (noch umzusetzen):** Sofort wird nur gemeldet, wenn `findings_current.immediate_notify` wahr ist.
+**Regel fuer `/notify`:** Gemeldet wird nur, wenn `findings_current.immediate_notify` wahr ist.
 Das ist bei Meldungstreffern immer so, bei Inventarfunden nur ab `high` oder bei KEV. Der volle NVD-Bestand kann
-in einem Lauf viele alte CVEs liefern; die uebrigen erscheinen nur in Uebersicht und Bericht.
+in einem Lauf viele alte CVEs liefern; die uebrigen erscheinen nur in Uebersicht und Lagebericht.
+
+### Versand (`/notify`, `app/notify.py`)
+
+Ein Lauf (n8n alle 5 Minuten oder "Jetzt senden") hat drei Schritte:
+1. **Vormerken** je aktivem Empfaenger: offene Treffer ab `min_risk_level` mit `immediate_notify`, deren Bearbeitungsstatus
+   nicht `done`/`irrelevant` ist und die fuer Empfaenger und Kanal noch nie oder nur mit niedrigerer Stufe gemeldet wurden.
+   Mit `notify_resolved` zusaetzlich Entwarnungen fuer gemeldete Treffer, die M3 in den letzten
+   `M4_NOTIFY_RESOLVED_MAX_AGE_DAYS` (7) Tagen geschlossen hat. Faellig: sofort, bei `daily` um `M4_DIGEST_HOUR` (7 Uhr),
+   bei `weekly` zusaetzlich am `M4_DIGEST_WEEKDAY` (0 = Montag), Zeitzone `M4_NOTIFY_TIMEZONE` (Europe/Berlin).
+2. **Aufraeumen** (`skipped` mit Grund): Treffer inzwischen erledigt, Empfaenger deaktiviert oder Kanal geaendert,
+   durch neuere Bewertung ersetzt.
+3. **Senden**: Sofort-Empfaenger bekommen je Treffer eine Nachricht mit dem Empfehlungstext ihrer Zielgruppe und
+   "Risiko gestiegen" bei Eskalation; mehr als `M4_NOTIFY_BUNDLE_OVER` (3) auf einmal (z. B. nach dem ersten Inventar-Import)
+   kommen gebuendelt. `daily`/`weekly` bekommen eine Sammelnachricht (`digest_id`). Fehlschlag: `failed`, Wiederholung nach
+   5, 10, 20, ... Minuten bis `M4_NOTIFY_MAX_ATTEMPTS` (5). Links zeigen auf `M4_PUBLIC_URL` (http://localhost:8080).
+
+### Lagebericht und CPE-Woerterbuch
+
+Der Lagebericht ist regelbasiert (kein LLM): Gesamtlage (`angespannt`, `erhoeht`, `stabil`, `ruhig`), offene Treffer nach
+Stufe, Fristen, im Zeitraum erledigte Treffer, neue Meldungen (nach `fetched_at`), wichtigste Risiken mit dem
+Management-Text von M3 und Entscheidungsbedarf. Die Oberflaeche zeigt ihn unter "Lagebericht" (drucken, als Markdown).
+
+`m4.cpe_products` ist eine materialisierte Sicht ueber `public.cve_affected` (nur NVD). Ist sie leer oder aelter als
+`M4_CPE_REFRESH_HOURS` (6), baut M4 sie bei der naechsten Suche im Hintergrund neu auf (Zeitpunkt in `m4.jobs`).
 
 ### Bestehende Datenbank: m4_initial.sql nachladen
 

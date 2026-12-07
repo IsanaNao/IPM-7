@@ -5,6 +5,7 @@ m3.findings_current und m3.findings_history.
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Literal
 
 import psycopg
@@ -39,6 +40,7 @@ SELECT r.id,
        r.url,
        r.lang,
        coalesce(r.published_at, r.fetched_at) AS published_at,
+       r.fetched_at,
        r.cve_ids,
        s.id AS source_id, s.name AS source_name, s.source_type,
        sm.category,
@@ -64,6 +66,7 @@ ORDER = {
     "newest": "coalesce(r.published_at, r.fetched_at) DESC, r.id DESC",
     "risk": "f.risk_rank ASC NULLS LAST, f.max_risk_score DESC NULLS LAST, coalesce(r.published_at, r.fetched_at) DESC",
     "trust": "ts.trust_score DESC NULLS LAST, coalesce(r.published_at, r.fetched_at) DESC",
+    "fetched": "r.fetched_at DESC, r.id DESC",
 }
 
 
@@ -82,7 +85,9 @@ def list_reports(
     analyzed: bool | None = Query(default=None, description="true = nur von M2 analysierte Meldungen, false = nur wartende"),
     status: ItemStatus | None = None,
     source_id: int | None = None,
-    sort: Literal["newest", "risk", "trust"] = "newest",
+    created_from: date | None = Query(default=None, description="Erfasst ab diesem Tag (fetched_at, UTC)"),
+    created_to: date | None = Query(default=None, description="Erfasst bis einschliesslich diesem Tag (fetched_at, UTC)"),
+    sort: Literal["newest", "risk", "trust", "fetched"] = "newest",
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     _: dict = Depends(current_user),
@@ -118,6 +123,13 @@ def list_reports(
     if source_id:
         where.append("r.source_id = %(source_id)s")
         params["source_id"] = source_id
+    # Erfasst = wann M1 die Meldung gespeichert hat (raw_items.fetched_at wird nur beim Einfuegen gesetzt)
+    if created_from:
+        where.append("r.fetched_at >= %(created_from)s::date")
+        params["created_from"] = created_from
+    if created_to:
+        where.append("r.fetched_at < %(created_to_excl)s::date")
+        params["created_to_excl"] = created_to + timedelta(days=1)
 
     rows = conn.execute(LIST_QUERY.format(where=" AND ".join(where), order=ORDER[sort]), params).fetchall()
     total = rows[0]["total"] if rows else 0

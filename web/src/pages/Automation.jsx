@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api.js'
-import { Card, Empty, ErrorBox, Loading, StatusBadge, TrustBadge, useApi } from '../components/ui.jsx'
+import { Card, Empty, ErrorBox, Loading, RiskBadge, StatusBadge, TrustBadge, useApi } from '../components/ui.jsx'
 import { CATEGORY, DATE_SOURCE, STATUS, TRUST, formatDate, label } from '../labels.js'
 
 const TARGETS = { irrelevant: 'Nicht relevant', done: 'Erledigt', in_progress: 'In Bearbeitung' }
@@ -17,7 +17,13 @@ const SCHEDULES = {
   weekly: 'wöchentlich',
   monthly: 'monatlich',
 }
-const FROM = { new: 'nur Meldungen mit Status „Neu“', open: 'Meldungen mit Status „Neu“ oder „In Bearbeitung“' }
+const FROM = { new: 'nur mit Status „Neu“', open: 'mit Status „Neu“ oder „In Bearbeitung“' }
+// Inventarfunde = bekannte Schwachstellen im Inventar ohne Meldung (Treffer zu einer Meldung folgen immer der Meldung)
+const APPLIES_TO = {
+  reports: 'Meldungen',
+  inventory: 'Inventarfunde (ohne Meldung)',
+  all: 'Meldungen und Inventarfunde',
+}
 
 // Typische Szenarien als Startpunkt
 const TEMPLATES = [
@@ -33,7 +39,7 @@ const TEMPLATES = [
     hint: 'Bestätigte Meldungen mit eigenem betroffenem System direkt in Bearbeitung nehmen.' },
 ]
 
-const EMPTY = { name: '', is_active: true, from_status: 'new', target_status: 'irrelevant', schedule: 'daily',
+const EMPTY = { name: '', is_active: true, applies_to: 'reports', from_status: 'new', target_status: 'irrelevant', schedule: 'daily',
                 min_age_amount: null, min_age_unit: 'days', age_basis: 'first_known',
                 max_trust: null, trust_labels: null, categories: null, affected: null }
 
@@ -67,7 +73,7 @@ function RuleForm({ initial, onCancel, onSaved }) {
   const hasCondition = ['min_age_amount', 'max_trust', 'trust_labels', 'categories', 'affected'].some((k) => rule[k] !== null && rule[k] !== undefined)
 
   // Vorschau neu berechnen, sobald sich die Regel aendert (kurz verzoegert)
-  const key = JSON.stringify([rule.from_status, rule.target_status, rule.min_age_amount, rule.min_age_unit, rule.age_basis, rule.max_trust, rule.trust_labels, rule.categories, rule.affected])
+  const key = JSON.stringify([rule.applies_to, rule.from_status, rule.target_status, rule.min_age_amount, rule.min_age_unit, rule.age_basis, rule.max_trust, rule.trust_labels, rule.categories, rule.affected])
   useEffect(() => {
     if (!hasCondition) { setPreview(null); return undefined }
     const timer = setTimeout(() => {
@@ -97,8 +103,22 @@ function RuleForm({ initial, onCancel, onSaved }) {
         <input value={rule.name} onChange={(e) => set({ name: e.target.value })} required maxLength={200}
                placeholder="z. B. Alte unbestätigte Meldungen" /></label>
 
+      <div className="rule-line">
+        <span>Anwenden auf</span>
+        <select value={rule.applies_to} onChange={(e) => set({ applies_to: e.target.value })}>
+          {Object.entries(APPLIES_TO).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
+        </select>
+      </div>
+      {rule.applies_to !== 'reports' && (
+        <p className="small tone-warn">
+          Inventarfunde sind bekannte Schwachstellen auf eigenen Systemen. Als erledigt oder nicht relevant markierte Funde
+          verschwinden aus Übersicht, Kennzahlen und Benachrichtigungen. Das Alter zählt ab Veröffentlichung der CVE oder
+          Aufnahme in CISA KEV; Bedingungen zur Glaubwürdigkeit treffen auf Inventarfunde nie zu.
+        </p>
+      )}
+
       <fieldset className="rule-block">
-        <legend>Wenn eine Meldung …</legend>
+        <legend>Wenn {rule.applies_to === 'inventory' ? 'ein Inventarfund' : rule.applies_to === 'all' ? 'eine Meldung oder ein Inventarfund' : 'eine Meldung'} …</legend>
         <div className="rule-line">
           <label className="check"><input type="checkbox" checked={rule.min_age_amount !== null}
             onChange={(e) => set({ min_age_amount: e.target.checked ? 30 : null })} /> seit mehr als</label>
@@ -186,8 +206,10 @@ function RuleForm({ initial, onCancel, onSaved }) {
           <span className="muted">Vorschau wird berechnet …</span>
         ) : (
           <>
-            <strong>Trifft jetzt auf {preview.count} Meldung{preview.count === 1 ? '' : 'en'} zu</strong>
-            {preview.sample.length > 0 && (
+            {rule.applies_to !== 'inventory' && (
+              <strong>Trifft jetzt auf {preview.count} Meldung{preview.count === 1 ? '' : 'en'} zu</strong>
+            )}
+            {rule.applies_to !== 'inventory' && preview.sample.length > 0 && (
               <ul className="small">
                 {preview.sample.map((m) => (
                   <li key={m.id}>
@@ -201,6 +223,28 @@ function RuleForm({ initial, onCancel, onSaved }) {
                 ))}
                 {preview.count > preview.sample.length && <li className="muted">… und {preview.count - preview.sample.length} weitere</li>}
               </ul>
+            )}
+            {rule.applies_to !== 'reports' && (
+              <>
+                <div><strong>Trifft jetzt auf {preview.inventory_count} Inventarfund{preview.inventory_count === 1 ? '' : 'e'} zu</strong></div>
+                {preview.inventory_sample?.length > 0 && (
+                  <ul className="small">
+                    {preview.inventory_sample.map((f) => (
+                      <li key={f.match_id}>
+                        <RiskBadge level={f.risk_level} />{' '}
+                        <Link to={`/findings/${f.match_id}`} target="_blank">{f.cve_id}</Link>{' '}
+                        <span className="muted">
+                          · {f.asset_name} · {f.first_known_at ? `bekannt seit ${formatDate(f.first_known_at, false)}` : 'ohne Datum'}
+                          {f.first_known_source && ` (${label(DATE_SOURCE, f.first_known_source)})`}
+                        </span>
+                      </li>
+                    ))}
+                    {preview.inventory_count > preview.inventory_sample.length && (
+                      <li className="muted">… und {preview.inventory_count - preview.inventory_sample.length} weitere</li>
+                    )}
+                  </ul>
+                )}
+              </>
             )}
           </>
         )}
@@ -292,7 +336,7 @@ export default function Automation() {
                     <td>
                       <strong>{r.name}</strong>
                       <div className="small">Wenn {describe(r)}</div>
-                      <div className="muted small">{FROM[r.from_status]}</div>
+                      <div className="muted small">{APPLIES_TO[r.applies_to || 'reports']}, {FROM[r.from_status]}</div>
                     </td>
                     <td><StatusBadge status={r.target_status} /></td>
                     <td>

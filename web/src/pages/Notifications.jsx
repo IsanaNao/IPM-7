@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { api } from '../api.js'
-import { Card, Empty, ErrorBox, Loading, RiskBadge, useApi } from '../components/ui.jsx'
-import { AUDIENCE, RISK, RISK_LEVELS, label } from '../labels.js'
+import { Card, Empty, ErrorBox, Loading, Pagination, RiskBadge, useApi } from '../components/ui.jsx'
+import { AUDIENCE, RISK, RISK_LEVELS, formatDate, label } from '../labels.js'
 
 const TIMING = { immediate: 'sofort', daily: 'täglich gesammelt', weekly: 'wöchentlich gesammelt' }
 
@@ -142,6 +143,68 @@ function RecipientForm({ initial, onCancel, onSaved }) {
   )
 }
 
+// ---------------------------------------------------------------- Versandprotokoll
+
+const LOG_STATUS = {
+  queued: { text: 'vorgemerkt', dot: '' },
+  sent: { text: 'gesendet', dot: 'dot-good' },
+  failed: { text: 'fehlgeschlagen', dot: 'dot-bad' },
+  skipped: { text: 'übersprungen', dot: 'dot-warn' },
+}
+const LOG_LIMIT = 25
+
+function NotificationLog({ refreshKey }) {
+  const [status, setStatus] = useState('')
+  const [offset, setOffset] = useState(0)
+  const { data, error, loading, reload } = useApi('/api/notification-log', { status, offset, limit: LOG_LIMIT })
+  useEffect(() => { if (refreshKey) reload() }, [refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <Card title="Versandprotokoll" actions={
+      <>
+        <select value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0) }} aria-label="Status">
+          <option value="">Alle</option>
+          {Object.entries(LOG_STATUS).map(([k, v]) => (
+            <option key={k} value={k}>{v.text}{data?.counts?.[k] ? ` (${data.counts[k]})` : ''}</option>
+          ))}
+        </select>
+        <button className="btn btn-small" onClick={reload}>Aktualisieren</button>
+      </>
+    }>
+      <ErrorBox error={error} />
+      {loading && !data && <Loading />}
+      {data && (data.items.length === 0 ? <Empty>Noch nichts verschickt.</Empty> : (
+        <table className="table">
+          <thead><tr><th>Status</th><th>Art</th><th>Treffer</th><th>Empfänger</th><th>Zeit</th></tr></thead>
+          <tbody>
+            {data.items.map((l) => (
+              <tr key={l.id}>
+                <td>
+                  <span className={`dot ${LOG_STATUS[l.status].dot}`} />{LOG_STATUS[l.status].text}
+                  {l.attempts > 1 && <span className="muted small"> · {l.attempts} Versuche</span>}
+                  {l.error_message && <div className="small tone-bad">{l.error_message}</div>}
+                </td>
+                <td>{l.kind === 'resolved' ? 'Entwarnung' : <RiskBadge level={l.risk_level} />}{l.digest_id && <div className="muted small">gesammelt</div>}</td>
+                <td>
+                  <Link to={`/findings/${l.match_id}`}>{l.cve_id || l.title || `Treffer ${l.match_id}`}</Link>
+                  {l.asset_name && <div className="muted small">{l.asset_name}</div>}
+                </td>
+                <td>{l.recipient_name}</td>
+                <td className="small">
+                  {l.sent_at ? formatDate(l.sent_at) : l.status === 'failed' && l.next_attempt_at
+                    ? <>nächster Versuch {formatDate(l.next_attempt_at)}</>
+                    : l.status === 'queued' ? <>fällig {formatDate(l.scheduled_for)}</> : formatDate(l.created_at)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+      {data && <Pagination total={data.total} limit={LOG_LIMIT} offset={data.offset} onChange={setOffset} />}
+    </Card>
+  )
+}
+
 // ---------------------------------------------------------------- Seite
 
 export default function Notifications() {
@@ -149,6 +212,19 @@ export default function Notifications() {
   const [editing, setEditing] = useState(null)
   const [actionError, setActionError] = useState(null)
   const [tests, setTests] = useState({})   // Ergebnis der Testnachricht je Empfaenger
+  const [run, setRun] = useState({ busy: false, result: null, count: 0 })
+
+  async function sendNow() {
+    setActionError(null)
+    setRun((r) => ({ ...r, busy: true, result: null }))
+    try {
+      const result = await api('/api/notify/run', { method: 'POST' })
+      setRun((r) => ({ busy: false, result, count: r.count + 1 }))
+    } catch (err) {
+      setActionError(err)
+      setRun((r) => ({ ...r, busy: false }))
+    }
+  }
 
   async function sendTest(r) {
     setTests((t) => ({ ...t, [r.id]: { busy: true } }))
@@ -178,12 +254,25 @@ export default function Notifications() {
           <h1>Benachrichtigungen</h1>
           <p className="muted">
             Wer bei neuen Treffern informiert wird. Jeder Treffer wird je Empfänger nur einmal gemeldet,
-            erneut nur, wenn das Risiko steigt. Der Versand selbst folgt im nächsten Schritt.
+            erneut nur, wenn das Risiko steigt. Argos prüft alle 5 Minuten; gesammelte Nachrichten gehen täglich bzw. wöchentlich raus.
           </p>
         </div>
-        {!editing && <button className="btn btn-primary" onClick={() => setEditing(EMPTY)}>Empfänger hinzufügen</button>}
+        <div className="row">
+          <button className="btn" onClick={sendNow} disabled={run.busy}
+                  title="Neue Treffer sofort vormerken und fällige Nachrichten senden">
+            {run.busy ? 'Sende …' : 'Jetzt senden'}
+          </button>
+          {!editing && <button className="btn btn-primary" onClick={() => setEditing(EMPTY)}>Empfänger hinzufügen</button>}
+        </div>
       </header>
       <ErrorBox error={error || actionError} />
+      {run.result && (
+        <div className={`alert ${run.result.failed ? 'alert-warn' : 'alert-ok'}`} role="status">
+          {run.result.messages === 0 ? 'Nichts Neues zu senden.' : `${run.result.messages} Nachricht(en) verschickt.`}
+          {' '}{run.result.queued > 0 && `${run.result.queued} neu vorgemerkt. `}
+          {run.result.failed > 0 && `${run.result.failed} fehlgeschlagen, siehe Protokoll.`}
+        </div>
+      )}
 
       {editing && (
         <Card title={editing.id ? `Empfänger bearbeiten: ${editing.name}` : 'Neuer Empfänger'}>
@@ -249,6 +338,8 @@ export default function Notifications() {
           </p>
         </Card>
       )}
+
+      <NotificationLog refreshKey={run.count} />
     </>
   )
 }

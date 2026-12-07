@@ -27,7 +27,7 @@ Schema: `db/init/m1_initial.sql`. M1 schreibt `raw_items`, `fetch_runs`, `cve_fa
 | `cisa_kev` | KEV-JSON-Katalog | `cve_facts.kev_*` | |
 | `nvd` | NVD API 2.0: Aenderungen per `lastModified`, dazu gezielt CVEs aus Meldungen und KEV | `cve_facts`, `cve_affected` | `initial_days` (7), `page_size` (2000), `lookup_batch` (20, mit Key 100) |
 | `epss` | EPSS-CSV (gzip) | `cve_facts.epss_*`, nur bekannte CVEs | |
-| `osv` | OSV je neu aufgetauchter CVE, Pakete aus den Alias-Eintraegen (GHSA u. a.) | `cve_affected` (`osv`) | `batch` (200) |
+| `osv` | OSV je neu aufgetauchter CVE, Pakete aus den Alias-Eintraegen (GHSA u. a.); dazu je SBOM-Paket aus `m3.sbom_components` (nur lesend) eine OSV-`querybatch`-Abfrage per purl, deren CVEs genauso geladen werden | `cve_affected` (`osv`) | `batch` (200), `sbom_batch` (500 purls), `sbom_recheck_days` (7: alle purls erneut pruefen) |
 
 `sources.url` ist die Abruf-URL (bei `nvd`, `cisa_kev`, `epss`, `osv` die jeweilige API-/Datei-URL;
 die Standardwerte stehen in den Connectors und gelten nur bei leerem String).

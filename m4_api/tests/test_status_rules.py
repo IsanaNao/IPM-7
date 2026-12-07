@@ -237,3 +237,81 @@ def test_first_known_date_from_kev_and_cluster(data, db):
         assert row["first_known_source"] == "cluster"
     finally:
         db.execute("DELETE FROM m2.clusters WHERE id = %s", (cluster,))
+
+
+@pytest.fixture()
+def inventory(db):
+    """Zwei Inventarfunde ohne Meldung: CVE seit 4 Jahren bekannt (KEV-Frist laengst vorbei) und eine neue CVE."""
+    ids = {}
+    asset = db.execute("""INSERT INTO m3.assets (asset_key, name, asset_type, criticality, internet_exposed)
+                          VALUES (%s, 'Regel-Firewall', 'firewall', 5, true) RETURNING id""", (f"m4rules-fw-{N}",)).fetchone()["id"]
+    comp = db.execute("""INSERT INTO m3.sbom_components (asset_id, origin, component_type, name, version, vendor_norm, product_norm)
+                         VALUES (%s, 'manual', 'firmware', 'RuleOS', '1.0', 'rulevendor', 'ruleos') RETURNING id""", (asset,)).fetchone()["id"]
+    for key, cve, age_days in [("inv_old", f"CVE-2099-{N}8", 1500), ("inv_new", f"CVE-2099-{N}9", 3)]:
+        db.execute("""INSERT INTO public.cve_facts (cve_id, published_at) VALUES (%s, now() - make_interval(days => %s))""",
+                   (cve, age_days))
+        ids[key] = db.execute(
+            """INSERT INTO m3.matches (raw_item_id, component_id, cve_id, match_key, match_method, confidence,
+                                       version_status, is_direct, dependency_path)
+               VALUES (NULL, %s, %s, %s, 'cpe_version', 0.95, 'affected', true, ARRAY[%s::bigint]) RETURNING id""",
+            (comp, cve, cve, comp)).fetchone()["id"]
+        db.execute("""INSERT INTO m3.risk_assessments (match_id, scoring_branch, score, risk_level, action_code, deadline_at,
+                          policy_version, asset_criticality, internet_exposed, match_confidence, category,
+                          factor_breakdown, risk_fingerprint)
+                      VALUES (%s, 'cve', 90, 'critical', 'patch_immediately', '2022-04-15 23:59:59+00', 'test', 5, true,
+                              0.95, 'VULNERABILITY', '{}', 'fp')""", (ids[key],))
+    yield ids
+    matches = list(ids.values())
+    db.execute("DELETE FROM m4.item_status WHERE match_id = ANY(%s)", (matches,))
+    db.execute("DELETE FROM m3.risk_assessments WHERE match_id = ANY(%s)", (matches,))
+    db.execute("DELETE FROM m3.matches WHERE id = ANY(%s)", (matches,))
+    db.execute("DELETE FROM m3.sbom_components WHERE id = %s", (comp,))
+    db.execute("DELETE FROM m3.assets WHERE id = %s", (asset,))
+    db.execute("DELETE FROM public.cve_facts WHERE cve_id = ANY(%s)", ([f"CVE-2099-{N}8", f"CVE-2099-{N}9"],))
+
+
+OLD_30 = {"name": "Alt", "target_status": "irrelevant", "min_age_amount": 30, "min_age_unit": "days", "schedule": "always"}
+
+
+def finding_status(db, match_id):
+    row = db.execute("SELECT status, note FROM m4.item_status WHERE match_id = %s", (match_id,)).fetchone()
+    return row or {"status": "new", "note": None}
+
+
+def test_reports_rule_leaves_inventory_findings_alone(client, admin, inventory, db):
+    db.execute("DELETE FROM m4.status_rules")
+    preview = client.post("/api/status-rules/preview", headers=admin, json=OLD_30).json()
+    assert preview["inventory_count"] == 0
+    client.post("/api/status-rules", headers=admin, json=OLD_30)
+    client.post("/api/status-rules/run", headers=admin)
+    assert finding_status(db, inventory["inv_old"])["status"] == "new"
+    db.execute("DELETE FROM m4.status_rules")
+
+
+@pytest.mark.parametrize("extra, expected_old", [
+    ({}, "irrelevant"),
+    ({"max_trust": 0.5}, "new"),                 # kein Trust-Score: Bedingung trifft nie zu
+    ({"affected": False}, "new"),                # Inventarfunde betreffen immer eigene Systeme
+    ({"categories": ["ATTACK"]}, "new"),
+    ({"categories": ["VULNERABILITY"]}, "irrelevant"),
+])
+def test_inventory_rule_by_cve_age(client, admin, inventory, db, extra, expected_old):
+    db.execute("DELETE FROM m4.status_rules")
+    rule = {**OLD_30, "applies_to": "inventory", **extra}
+    preview = client.post("/api/status-rules/preview", headers=admin, json=rule).json()
+    found = {f["match_id"] for f in preview["inventory_sample"]}
+    assert (inventory["inv_old"] in found) == (expected_old == "irrelevant")
+    assert inventory["inv_new"] not in found and preview["count"] == 0
+    r = client.post("/api/status-rules", headers=admin, json=rule)
+    assert r.status_code == 201 and r.json()["applies_to"] == "inventory"
+    result = client.post("/api/status-rules/run", headers=admin).json()
+    assert finding_status(db, inventory["inv_old"])["status"] == expected_old
+    assert finding_status(db, inventory["inv_new"])["status"] == "new"
+    if expected_old == "irrelevant":
+        assert result["rules"][0]["applied_inventory"] >= 1 and "Regel" in finding_status(db, inventory["inv_old"])["note"]
+        # Der Fund zaehlt nicht mehr zu den offenen Aufgaben
+        open_ids = [f["match_id"] for f in client.get("/api/findings", headers=admin,
+                                                       params={"status": "todo", "q": "Regel-Firewall"}).json()["items"]]
+        assert inventory["inv_old"] not in open_ids
+    db.execute("DELETE FROM m4.item_status WHERE match_id = ANY(%s)", (list(inventory.values()),))
+    db.execute("DELETE FROM m4.status_rules")

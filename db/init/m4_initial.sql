@@ -1,6 +1,6 @@
 -- Argos AI / M4 Zentrale API und Benachrichtigung: initiales Schema
 -- Eigene Tabellen von M4 (Schema m4): users, recipient_groups, recipients, status_rules,
--- notification_log, item_status, audit_log.
+-- notification_log, item_status, audit_log, jobs; Sichten report_dates, cpe_products.
 -- Die Tabelle public.sources gehoert zwar M4 (nur die API schreibt), liegt aber in m1_initial.sql,
 -- weil raw_items darauf verweist.
 --
@@ -251,6 +251,9 @@ CREATE TABLE m4.status_rules (
     id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name           text        NOT NULL CHECK (btrim(name) <> ''),
     is_active      boolean     NOT NULL DEFAULT true,
+    -- reports = Meldungen, inventory = Inventarfunde ohne Meldung (Status in item_status.match_id), all = beides
+    applies_to     text        NOT NULL DEFAULT 'reports'
+        CHECK (applies_to IN ('reports', 'inventory', 'all')),
     from_status    text        NOT NULL DEFAULT 'new'
         CHECK (from_status IN ('new', 'open')),           -- open = new oder in_progress
     target_status  text        NOT NULL
@@ -278,7 +281,7 @@ CREATE TABLE m4.status_rules (
         CHECK (num_nonnulls(min_age_amount, max_trust, trust_labels, categories, affected) >= 1)
 );
 
-COMMENT ON TABLE m4.status_rules IS 'Automatische Bearbeitung von Meldungen (Bearbeitungsstatus in item_status). Alle gesetzten Bedingungen muessen zutreffen.';
+COMMENT ON TABLE m4.status_rules IS 'Automatische Bearbeitung von Meldungen und/oder Inventarfunden (applies_to, Bearbeitungsstatus in item_status). Alle gesetzten Bedingungen muessen zutreffen.';
 
 CREATE TRIGGER status_rules_touch_updated_at
     BEFORE UPDATE ON m4.status_rules
@@ -331,10 +334,11 @@ CREATE TABLE m4.audit_log (
     user_id    bigint      REFERENCES m4.users (id) ON DELETE RESTRICT,
     username   text,
     action     text        NOT NULL
-        CHECK (action IN (
+        CONSTRAINT audit_log_action_check CHECK (action IN (
             'create', 'update', 'delete', 'import',
             'login', 'login_failed', 'logout', 'password_change',
-            'run_now', 'suppress', 'unsuppress', 'test_notification'
+            'run_now', 'suppress', 'unsuppress', 'test_notification',
+            'notify', 'send_report'
         )),
     entity     text        NOT NULL CHECK (entity <> ''),
     entity_id  text,
@@ -353,6 +357,31 @@ CREATE INDEX audit_log_user_id_idx ON m4.audit_log (user_id);
 CREATE TRIGGER audit_log_append_only
     BEFORE UPDATE OR DELETE ON m4.audit_log
     FOR EACH ROW EXECUTE FUNCTION m4.forbid_change();
+
+-- ---------------------------------------------------------------- cpe_products
+-- Woerterbuch fuer die Inventar-Suche: Hersteller und Produkte, wie sie in NVD-CPEs vorkommen (nur lesend aus
+-- public.cve_affected). Eine Abfrage direkt auf cve_affected waere bei vollem NVD-Bestand (Millionen Zeilen) je
+-- Tastendruck zu langsam. M4 baut die Sicht im Hintergrund neu auf (CPE_REFRESH_HOURS, m4.jobs).
+
+CREATE MATERIALIZED VIEW m4.cpe_products AS
+SELECT vendor, product, min(split_part(cpe, ':', 3)) AS part, count(DISTINCT cve_id) AS cve_count
+  FROM public.cve_affected
+ WHERE data_source = 'nvd' AND vendor IS NOT NULL AND product IS NOT NULL
+ GROUP BY vendor, product
+WITH NO DATA;
+
+CREATE UNIQUE INDEX cpe_products_key ON m4.cpe_products (vendor, product);
+CREATE INDEX cpe_products_product_idx ON m4.cpe_products (product text_pattern_ops);
+CREATE INDEX cpe_products_vendor_idx ON m4.cpe_products (vendor text_pattern_ops);
+
+-- ---------------------------------------------------------------- jobs
+-- Letzter Lauf von Hintergrundaufgaben in M4 (z. B. Neuaufbau von cpe_products).
+
+CREATE TABLE m4.jobs (
+    name        text        PRIMARY KEY,
+    last_run_at timestamptz,
+    last_error  text
+);
 
 -- ---------------------------------------------------------------- Startdaten
 -- Die drei Zielgruppen der Empfehlungstexte (m3.recommendations.audience). Empfaenger pflegt der Admin in der Oberflaeche.
