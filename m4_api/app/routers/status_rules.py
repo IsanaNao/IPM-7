@@ -4,8 +4,9 @@ Eine Regel setzt den Zielstatus bei allen Meldungen, auf die alle gesetzten Bedi
 nur bei Status "new", damit von Hand bearbeitete Meldungen unberuehrt bleiben. Vorschau und Anwenden nutzen dieselbe
 Abfrage. n8n ruft alle 15 Minuten POST /status-rules/run auf (interner Schluessel) und M4 wendet dann die Regeln an,
 deren Zeitplan (schedule) faellig ist. "Jetzt anwenden" (POST /api/status-rules/run) fuehrt alle aktiven aus.
-Das Alter zaehlt standardmaessig ab dem fruehesten belegten Datum des Sachverhalts (m4.report_dates: Meldung, CVE,
-CISA KEV, fruehere Meldungen im Cluster, Ereignisbeginn), wahlweise nur ab der Meldung; nie ab dem Abruf.
+Das Alter zaehlt standardmaessig ab der Veroeffentlichung der Meldung (raw_items.published_at), wahlweise ab dem
+fruehesten belegten Datum des Sachverhalts (m4.report_dates: Meldung, CVE, CISA KEV, fruehere Meldungen im Cluster,
+Ereignisbeginn); nie ab dem Abruf.
 """
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ class RuleIn(BaseModel):
     target_status: Literal["in_progress", "done", "irrelevant"]
     min_age_amount: int | None = Field(default=None, gt=0, le=3650)
     min_age_unit: AgeUnit = "days"
-    age_basis: AgeBasis = "first_known"
+    age_basis: AgeBasis = "report"
     max_trust: float | None = Field(default=None, gt=0, le=1)
     trust_labels: list[TrustLabel] | None = None
     categories: list[Category] | None = None
@@ -138,14 +139,15 @@ def _inventory_query(rule: dict) -> tuple[str, dict]:
     """SELECT der offenen Inventarfunde (Treffer ohne Meldung), die die Regel jetzt aendern wuerde.
 
     Gleiche Bedingungen wie bei Meldungen: Alter ab dem fruehesten Datum der CVE (Veroeffentlichung in der NVD oder
-    Aufnahme in CISA KEV; es gibt keine Meldung, deshalb gilt das auch bei age_basis = report). Inventarfunde haben
-    keinen Trust-Score, Bedingungen zur Glaubwuerdigkeit treffen nie zu. Sie betreffen immer eigene Systeme.
+    Aufnahme in CISA KEV; es gibt keine Meldung, deshalb gilt das auch bei age_basis = report). Inventarfunde stammen
+    aus amtlichen Quellen (NVD, CISA KEV) und gelten als "Bestaetigt": trust_labels trifft zu, wenn CONFIRMED dabei ist.
+    Einen Trust-Score haben sie nicht, max_trust trifft nie zu. Sie betreffen immer eigene Systeme.
     """
     where, params = _status_conditions(rule, "st.status")
     where.insert(0, "f.raw_item_id IS NULL")
     if rule.get("min_age_amount"):
         where.append(_age_condition(rule, "d.first_known_at", params))
-    if rule.get("max_trust") is not None or rule.get("trust_labels"):
+    if rule.get("max_trust") is not None or (rule.get("trust_labels") and "CONFIRMED" not in rule["trust_labels"]):
         where.append("false")
     if rule.get("categories"):
         where.append("f.category = ANY(%(categories)s)")
@@ -255,7 +257,8 @@ def preview(body: RuleIn, _: dict = Depends(require_role("admin")), conn: psycop
     if reports:
         sql, params = _matching_query(rule)
         result["count"] = conn.execute(f"SELECT count(*) AS n FROM ({sql}) m", params).fetchone()["n"]
-        result["sample"] = conn.execute(f"{sql} ORDER BY rd.first_known_at DESC NULLS LAST LIMIT 8", params).fetchall()
+        order = "rd.published_at" if body.age_basis == "report" else "rd.first_known_at"
+        result["sample"] = conn.execute(f"{sql} ORDER BY {order} DESC NULLS LAST LIMIT 8", params).fetchall()
     if inventory:
         sql, params = _inventory_query(rule)
         result["inventory_count"] = conn.execute(f"SELECT count(*) AS n FROM ({sql}) m", params).fetchone()["n"]

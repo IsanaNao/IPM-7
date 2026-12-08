@@ -119,17 +119,17 @@ Fehlermeldungen enthalten nie Webhook-URL oder Bot-Token. Testnachrichten enthal
 
 **Automatische Regeln:** Alle gesetzten Bedingungen muessen zutreffen. Mit `applies_to = inventory` oder `all` gelten sie
 auch fuer Inventarfunde ohne Meldung (Status in `item_status.match_id`): das Alter zaehlt dort ab der Veroeffentlichung
-der CVE oder der Aufnahme in CISA KEV (auch bei `age_basis = report`), Bedingungen zur Glaubwuerdigkeit treffen nie zu,
-`affected = false` ebenfalls nicht. Treffer zu einer Meldung folgen immer dem Status der Meldung. Standardmaessig nur fuer Meldungen mit Status
+der CVE oder der Aufnahme in CISA KEV (auch bei `age_basis = report`), sie gelten als „Bestaetigt“ (amtliche Quelle: `trust_labels` trifft zu, wenn `CONFIRMED` dabei ist;
+`max_trust` trifft nie zu), `affected = false` trifft nie zu. Treffer zu einer Meldung folgen immer dem Status der Meldung. Standardmaessig nur fuer Meldungen mit Status
 `new`, damit Handarbeit nie ueberschrieben wird. Jede geaenderte Meldung bekommt eine Notiz mit dem Regelnamen,
 jeder Lauf einen Eintrag im Audit-Log (bis zu 100 IDs). Meldungen ohne Trust-Score treffen Bedingungen zur
 Glaubwuerdigkeit nicht. Das Alter wird kalendergenau gerechnet (Monate, Jahre), nie ab dem Abruf; Meldungen ohne
 bekanntes Datum trifft die Altersbedingung nicht. Bezugsdatum (`age_basis`):
-- `first_known` (Standard): seit wann der Sachverhalt bekannt ist, frühestes Datum aus der Sicht `m4.report_dates`:
+- `report` (Standard): Veroeffentlichung der Meldung laut Quelle (`raw_items.published_at`).
+- `first_known`: seit wann der Sachverhalt bekannt ist, frühestes Datum aus der Sicht `m4.report_dates`:
   Veroeffentlichung der Meldung, der CVE (NVD), Aufnahme in CISA KEV, fruehere Meldungen im selben M2-Cluster,
   Beginn des Ereignisses laut M2. Die Herkunft (`first_known_source`) steht in der Vorschau und in der Detailansicht.
   Hinweis: ist ein M2-Cluster zu grob (z. B. mehrere Patchdays in einem Cluster), wirkt eine Meldung aelter, als sie ist.
-- `report`: nur die Veroeffentlichung dieser Meldung.
 Zeitplan je Regel (`schedule`): `always` (bei jedem Lauf), `hourly`, `daily`, `weekly`, `monthly`.
 
 **Quellen:** `config` darf keine Zugangsdaten enthalten (Schluessel wie `password`, `token`, `api_key` -> 422),

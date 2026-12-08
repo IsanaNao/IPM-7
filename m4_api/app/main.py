@@ -174,11 +174,11 @@ SCHEMA_UPGRADES = (
             CHECK (from_status IN ('new', 'open')),           -- open = new oder in_progress
         target_status  text        NOT NULL
             CHECK (target_status IN ('in_progress', 'done', 'irrelevant')),
-        -- Alter kalendergenau, Bezug: first_known = fruehestes belegtes Datum (m4.report_dates), report = nur diese Meldung
+        -- Alter kalendergenau, Bezug: report = Veroeffentlichung der Meldung (Standard), first_known = fruehestes belegtes Datum (m4.report_dates)
         min_age_amount integer     CHECK (min_age_amount > 0),
         min_age_unit   text        NOT NULL DEFAULT 'days'
             CHECK (min_age_unit IN ('days', 'weeks', 'months', 'years')),
-        age_basis      text        NOT NULL DEFAULT 'first_known'
+        age_basis      text        NOT NULL DEFAULT 'report'
             CHECK (age_basis IN ('first_known', 'report')),
         max_trust      numeric(3,2) CHECK (max_trust > 0 AND max_trust <= 1),   -- trust_score < max_trust
         trust_labels   text[]      CHECK (trust_labels <@ ARRAY['CONFIRMED', 'UNCONFIRMED', 'CONTRADICTORY']),
@@ -220,6 +220,8 @@ SCHEMA_UPGRADES = (
     # Bezugsdatum fuer das Alter (neu: fruehestes belegtes Datum) und die Sicht dafuer
     """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS age_basis text NOT NULL DEFAULT 'first_known'
            CHECK (age_basis IN ('first_known', 'report'))""",
+    # Standard-Bezugsdatum: Veroeffentlichung der Meldung (bestehende Regeln behalten ihre Einstellung)
+    "ALTER TABLE m4.status_rules ALTER COLUMN age_basis SET DEFAULT 'report'",
     # Regeln auch fuer Inventarfunde ohne Meldung (bestehende Regeln bleiben bei Meldungen)
     """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS applies_to text NOT NULL DEFAULT 'reports'
            CHECK (applies_to IN ('reports', 'inventory', 'all'))""",
