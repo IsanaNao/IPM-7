@@ -145,7 +145,7 @@ Für die Verwaltungsseite: Asset-Stammdaten, `active_component_count`, `open_fin
 ## 6. Endpunkte
 
 Alle Endpunkte außer `GET /health` brauchen den Header `X-API-Key` (Abschnitt 7).
-Aufrufer sind nur n8n (`/run`) und M4 (Import, Fehlalarme). M3 ist von außen nicht erreichbar.
+Aufrufer sind nur n8n (`/run`, `/images/scan-due`) und M4 (Import, Fehlalarme, Container-Images). M3 ist von außen nicht erreichbar.
 
 | Methode | Pfad | Aufrufer | Zweck |
 |---|---|---|---|
@@ -155,6 +155,10 @@ Aufrufer sind nur n8n (`/run`) und M4 (Import, Fehlalarme). M3 ist von außen ni
 | POST | `/import/sbom?asset_key=...` | M4 | CycloneDX-JSON (Syft) für ein Asset |
 | POST | `/suppressions` | M4 | Treffer als Fehlalarm markieren |
 | DELETE | `/suppressions/{id}` | M4 | Markierung aufheben (wird nur deaktiviert) |
+| GET/POST | `/images` | M4 | Beobachtete Container-Images auflisten / anlegen (Abschnitt 6a) |
+| PATCH/DELETE | `/images/{id}` | M4 | Pausieren, Intervall, Zugangsdaten / Beobachtung beenden |
+| POST | `/images/{id}/scan` | M4 | Sofort neu scannen (auch bei gleichem Digest) |
+| POST | `/images/scan-due` | n8n | Fällige Images im Hintergrund scannen (alle 15 Minuten) |
 
 ### `POST /run`
 Kein Body. Antwort: `{"processed": 12, "matched": 3, "no_match": 6, "skipped": 2, "failed": 1, "inventory": 4,
@@ -216,6 +220,40 @@ Antwort: `{"suppression_id", "created", "matches_resolved"}` (erneutes Markieren
 
 `GET /suppressions` listet aktive Markierungen. `DELETE /suppressions/{id}` hebt eine Markierung auf (nur deaktiviert);
 der nächste `/run` gleicht wieder ab und öffnet den Treffer mit einer neuen Bewertung.
+
+### 6a. Beobachtete Container-Images (`/images`)
+Statt eine SBOM selbst zu erzeugen und hochzuladen, nennt man Image und Registry (Seite „Container-Images“ in der
+Oberfläche). M3 erzeugt die SBOM dann selbst mit Syft, das direkt aus der Registry liest (kein Docker-Daemon, kein Docker-Socket).
+
+Body von `POST /images`: `{"asset_key": "host-01", "image": "team/app:1.4", "registry": "ghcr.io", "registry_username": "...",
+"registry_password": "...", "scan_interval_hours": 24, "created_by": "admin"}`. `registry` darf fehlen (Docker Hub) oder im
+Image stehen (`ghcr.io/team/app:1.4`). Gespeichert wird die vollständige Form (`docker.io/library/nginx:1.27`); sie ist auch
+`image_ref` der Pakete. Fehler: 404 (Asset unbekannt), 409 (Asset deaktiviert, Image schon beobachtet), 422 (Image ungültig,
+Passwort ohne Benutzername, `M3_CREDENTIALS_KEY` fehlt).
+
+Ablauf je fälligem Image (Intervall abgelaufen, neu angelegt oder „Jetzt scannen“):
+1. Digest des Tags per `HEAD /v2/<repo>/manifests/<tag>` abfragen (Docker Hub, GHCR, GitLab, Harbor, ... mit Token- oder Basic-Anmeldung).
+2. Gleicher Digest wie beim letzten erfolgreichen Scan: nichts zu tun (`status = unchanged`).
+3. Sonst `syft scan registry:<image>@<digest> -o cyclonedx-json` und weiter wie bei `POST /import/sbom`
+   (Schnappschuss je Asset und Image, Pakete aus der alten Version werden deaktiviert).
+
+Syft läuft ohne Datenbank-Sperre; nur das Schreiben wartet bis zu `M3_IMAGE_APPLY_WAIT_SECONDS` auf `/run` oder einen Import.
+Fehler (Registry nicht erreichbar, Anmeldung abgelehnt, Syft-Fehler) stehen in `status = error` und `last_error`;
+der nächste Versuch kommt nach dem Intervall oder mit „Jetzt scannen“. `DELETE` beendet die Beobachtung und deaktiviert die Pakete.
+
+**Zugangsdaten:** Das Passwort (besser: ein Token nur mit Leserecht) wird mit `M3_CREDENTIALS_KEY` verschlüsselt
+gespeichert, nie zurückgegeben und nie ins Log oder Audit-Log geschrieben. Syft bekommt es nur als Umgebungsvariable des
+einzelnen Aufrufs. Ohne `M3_CREDENTIALS_KEY` lassen sich nur öffentliche Images beobachten.
+
+| Variable | Standard | Zweck |
+|---|---|---|
+| `M3_CREDENTIALS_KEY` | leer | Schlüssel für Registry-Passwörter, mindestens 32 Zeichen |
+| `M3_SYFT_TIMEOUT` | `900` | Sekunden je Syft-Lauf |
+| `M3_REGISTRY_TIMEOUT` | `30` | Sekunden je Anfrage an die Registry |
+| `M3_IMAGE_APPLY_WAIT_SECONDS` | `300` | Wartezeit auf einen laufenden `/run`, danach neuer Versuch beim nächsten Takt |
+| `M3_SYFT_BIN` | `syft` | Pfad zu Syft (im Docker-Image enthalten) |
+
+Nicht unterstützt: Registries nur über HTTP oder mit selbst signiertem Zertifikat.
 
 ## 7. Authentifizierung und Fehler
 
@@ -325,6 +363,7 @@ flowchart LR
     C -->|parent_component_id| C
     C --> M
     C --> S[m3.suppressions]
+    A --> I[m3.image_sources]
     M --> R[m3.risk_assessments]
     R --> E[m3.recommendations]
     R --> V[m3.evidence]
@@ -362,6 +401,8 @@ Treffer und Nicht-Treffer nach Version, Neubewertung bei KEV-Änderung (neue `ri
 Update schließt Treffer (`version_not_affected`), Downgrade öffnet ihn wieder, deaktiviertes Asset, 401 und 409,
 Inventarfunde ohne Meldung, Namenshinweise, Fehlalarm markieren und aufheben,
 SBOM-Import (`tests/test_sbom_integration.py`): purl/OSV-Treffer mit Pfad, PyPI-Namen, deb nicht abgeglichen, neue SBOM-Version,
+Container-Images (`tests/test_images.py`, Registry und Syft simuliert): Image-Namen, Digest mit Token-Anmeldung,
+Verschlüsselung, Scan, unveränderter Digest, Fehler, Entfernen deaktiviert Pakete,
 Abgleich ohne CVE-Daten (`tests/test_fallback.py`): Angriff ohne CVE über Produktname, CVE ohne NVD-Daten
 (gekappt auf `high`, nach Nachladen `cpe_version`), Herstellerbezug ein Treffer je Asset, allgemeiner Name und
 fremder Hersteller ohne Treffer, Fehlalarm ohne CVE,

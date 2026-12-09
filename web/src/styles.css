@@ -161,6 +161,7 @@ ul { margin: 0 0 8px; padding-left: 20px; }
 .btn-primary:hover:not(:disabled) { background: var(--primary); filter: brightness(1.08); }
 .btn-ghost { border-color: transparent; background: transparent; }
 .btn-danger { color: var(--critical); }
+.error-text { color: var(--critical); }
 .btn-small { padding: 3px 9px; font-size: 0.8rem; }
 .btn-block { width: 100%; }
 

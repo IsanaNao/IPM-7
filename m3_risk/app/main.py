@@ -1,10 +1,11 @@
 """M3 Unternehmensabgleich, Lieferkette und Risiko: HTTP-Schnittstelle.
 
-Aufrufer sind nur n8n (/run) und M4 (Import, Fehlalarme). Alle Endpunkte ausser /health
+Aufrufer sind nur n8n (/run, /images/scan-due) und M4 (Import, Fehlalarme, Container-Images). Alle Endpunkte ausser /health
 brauchen den Header X-API-Key. Details: m3_risk/README.md.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import os
@@ -16,11 +17,10 @@ import psycopg
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
-from . import config, pipeline
-import hashlib
-
+from . import config, images, pipeline, registry, secretbox
 from .inventory import CsvValidationError, apply_inventory, naming_warnings, parse_csv
 from .sbom import SbomError, apply_sbom, default_image_ref, parse_cyclonedx
 from .risk import load_policy
@@ -174,3 +174,147 @@ def delete_suppression(suppression_id: int) -> dict:
             if n == 0:
                 raise HTTPException(status_code=404, detail=f"Aktive Markierung {suppression_id} existiert nicht")
             return {"suppression_id": suppression_id, "lifted": True}
+
+
+# ---------------------------------------------------------------- Beobachtete Container-Images
+
+SCANNER = images.Scanner(exclusive_db)
+
+
+class ImageSourceIn(BaseModel):
+    asset_key: str = Field(min_length=1, max_length=200)
+    image: str = Field(min_length=1, max_length=500)
+    registry: str | None = Field(default=None, max_length=255)
+    registry_username: str | None = Field(default=None, max_length=255)
+    registry_password: str | None = Field(default=None, max_length=4096)
+    scan_interval_hours: int = Field(default=24, ge=1, le=720)
+    created_by: str = Field(min_length=1, max_length=200)
+
+
+class ImageSourcePatch(BaseModel):
+    is_enabled: bool | None = None
+    scan_interval_hours: int | None = Field(default=None, ge=1, le=720)
+    registry_username: str | None = Field(default=None, max_length=255)
+    registry_password: str | None = Field(default=None, max_length=4096)
+    clear_credentials: bool = False
+
+
+def _encrypt(password: str | None) -> str | None:
+    if not password:
+        return None
+    try:
+        return secretbox.encrypt(password)
+    except secretbox.CredentialsError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+def _one_source(conn: psycopg.Connection, source_id: int) -> dict:
+    rows = images.list_sources(conn, source_id)
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Image {source_id} existiert nicht")
+    return rows[0]
+
+
+@app.get("/images", dependencies=[Depends(authorize)])
+def list_image_sources() -> dict:
+    with psycopg.connect(config.DATABASE_URL, row_factory=dict_row) as conn:
+        return {"items": images.list_sources(conn), "credentials_supported": secretbox.available()}
+
+
+@app.post("/images", status_code=201, dependencies=[Depends(authorize)])
+def create_image_source(body: ImageSourceIn) -> dict:
+    """Neues Image beobachten. Der erste Scan startet sofort im Hintergrund."""
+    try:
+        ref = str(registry.parse_image_ref(body.image, body.registry))
+    except registry.ImageRefError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    username = (body.registry_username or "").strip() or None
+    if body.registry_password and not username:
+        raise HTTPException(status_code=422, detail="Passwort ohne Benutzername angegeben")
+    encrypted = _encrypt(body.registry_password)
+    with psycopg.connect(config.DATABASE_URL, row_factory=dict_row, autocommit=True) as conn:
+        asset = conn.execute("SELECT id, is_active FROM m3.assets WHERE asset_key = %s", (body.asset_key,)).fetchone()
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"Asset '{body.asset_key}' existiert nicht")
+        if not asset["is_active"]:
+            raise HTTPException(status_code=409, detail=f"Asset '{body.asset_key}' ist deaktiviert")
+        try:
+            sid = conn.execute(
+                """INSERT INTO m3.image_sources (asset_id, image_ref, registry_username, registry_password_enc,
+                                                 scan_interval_hours, scan_requested, created_by)
+                   VALUES (%s,%s,%s,%s,%s,true,%s) RETURNING id""",
+                (asset["id"], ref, username, encrypted, body.scan_interval_hours, body.created_by)).fetchone()["id"]
+        except UniqueViolation:
+            raise HTTPException(status_code=409, detail=f"{ref} wird fuer '{body.asset_key}' schon beobachtet")
+        created = _one_source(conn, sid)
+    SCANNER.kick()
+    return created
+
+
+@app.patch("/images/{source_id}", dependencies=[Depends(authorize)])
+def update_image_source(source_id: int, body: ImageSourcePatch) -> dict:
+    """Pausieren, Intervall oder Zugangsdaten aendern. Ein leeres Passwort laesst das gespeicherte unveraendert."""
+    with psycopg.connect(config.DATABASE_URL, row_factory=dict_row, autocommit=True) as conn:
+        current = conn.execute("SELECT registry_username FROM m3.image_sources WHERE id = %s",
+                               (source_id,)).fetchone()
+        if current is None:
+            raise HTTPException(status_code=404, detail=f"Image {source_id} existiert nicht")
+        sets: dict[str, object] = {}
+        if body.is_enabled is not None:
+            sets["is_enabled"] = body.is_enabled
+        if body.scan_interval_hours is not None:
+            sets["scan_interval_hours"] = body.scan_interval_hours
+        if body.clear_credentials:
+            sets["registry_username"] = None
+            sets["registry_password_enc"] = None
+        else:
+            username = (body.registry_username or "").strip() or None
+            if username:
+                sets["registry_username"] = username
+            if body.registry_password:
+                if not (username or current["registry_username"]):
+                    raise HTTPException(status_code=422, detail="Passwort ohne Benutzername angegeben")
+                sets["registry_password_enc"] = _encrypt(body.registry_password)
+        if "registry_username" in sets or "registry_password_enc" in sets:
+            sets["scan_requested"] = True          # neue Zugangsdaten gleich pruefen
+        if sets:
+            columns = ", ".join(f"{name} = %s" for name in sets)
+            conn.execute(f"UPDATE m3.image_sources SET {columns} WHERE id = %s", (*sets.values(), source_id))
+        updated = _one_source(conn, source_id)
+    if sets.get("scan_requested") and updated["is_enabled"]:
+        SCANNER.kick()
+    return updated
+
+
+@app.delete("/images/{source_id}", dependencies=[Depends(authorize)])
+def delete_image_source(source_id: int) -> dict:
+    """Beobachtung beenden. Die Pakete des Images werden deaktiviert, offene Treffer schliesst der naechste /run."""
+    with exclusive_db() as conn:
+        with conn.transaction():
+            row = conn.execute("DELETE FROM m3.image_sources WHERE id = %s RETURNING asset_id, image_ref",
+                               (source_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"Image {source_id} existiert nicht")
+            n = conn.execute("UPDATE m3.sbom_components SET is_active = false WHERE origin = 'sbom' "
+                             "AND asset_id = %s AND image_ref = %s AND is_active",
+                             (row["asset_id"], row["image_ref"])).rowcount
+            return {"id": source_id, "deleted": True, "components_deactivated": n}
+
+
+@app.post("/images/{source_id}/scan", status_code=202, dependencies=[Depends(authorize)])
+def scan_image_source(source_id: int) -> dict:
+    """Scannt das Image beim naechsten Durchgang neu, auch wenn sich der Digest nicht geaendert hat."""
+    with psycopg.connect(config.DATABASE_URL, row_factory=dict_row, autocommit=True) as conn:
+        row = conn.execute("UPDATE m3.image_sources SET scan_requested = true WHERE id = %s RETURNING is_enabled",
+                           (source_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Image {source_id} existiert nicht")
+        if not row["is_enabled"]:
+            raise HTTPException(status_code=409, detail="Das Image ist pausiert")
+    return {"id": source_id, "queued": True, "started": SCANNER.kick()}
+
+
+@app.post("/images/scan-due", status_code=202, dependencies=[Depends(authorize)])
+def scan_due_images() -> dict:
+    """Von n8n im Takt aufgerufen. Antwortet sofort, gescannt wird im Hintergrund."""
+    return {"started": SCANNER.kick()}

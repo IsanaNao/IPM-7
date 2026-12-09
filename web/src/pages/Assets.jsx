@@ -225,7 +225,7 @@ function SbomImport({ assets, onDone }) {
         <em>axios 1.6.0</em> enthalten ist, und erkennt Lücken in dieser Bibliothek.
       </p>
       <p className="muted small">
-        Nur nötig für eigene Container (z. B. n8n, Grafana, PostgreSQL). Für Firewalls, Server-Betriebssysteme und Programme reicht die CSV.
+        Nur nötig für eigene Container (z. B. n8n, Grafana, PostgreSQL). Für Firewalls, Server-Betriebssysteme und Programme reicht die CSV. Automatisch und regelmäßig: <Link to="/images">Container-Images</Link>.
       </p>
       {containers.length === 0 ? (
         <div className="alert alert-info small">Zuerst das Inventar als CSV importieren: Eine SBOM gehört immer zu einem System daraus.</div>

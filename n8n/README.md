@@ -17,6 +17,7 @@ veroeffentlicht `init.sh` den Workflow.
 | `m1_translate.json` | alle 2 Minuten | `POST m1:8000/translate`: ausstehende Meldungen uebersetzen |
 | `m2_analyze.json` | alle 5 Minuten | `POST m2:8000/run`: bis zu `M2_BATCH_SIZE` (Standard 5) uebersetzte Meldungen analysieren |
 | `m3_assess.json` | alle 5 Minuten | `POST m3:8000/run`: neue oder geaenderte Meldungen mit dem Inventar abgleichen und bewerten |
+| `m3_image_scan.json` | alle 15 Minuten | `POST m3:8000/images/scan-due`: beobachtete Container-Images, deren Intervall abgelaufen ist, im Hintergrund pruefen (Digest) und bei Aenderung mit Syft neu scannen. Antwortet sofort |
 | `m4_status_rules.json` | alle 15 Minuten | `POST m4:8000/status-rules/run`: automatische Regeln fuer den Bearbeitungsstatus anwenden, deren Zeitplan (stuendlich, taeglich, ...) faellig ist (Seite "Automatik" in der Oberflaeche) |
 | `m4_notify.json` | alle 5 Minuten | `POST m4:8000/notify`: neue Treffer je Empfaenger vormerken und faellige Benachrichtigungen senden (sofort, taegliche bzw. woechentliche Sammelnachricht, Entwarnungen) |
 | `m4_run_now.json` | auf Abruf (Webhook) | `POST n8n:5678/webhook/run-now` von M4 ("Jetzt ausfuehren" in der Oberflaeche). Header `X-Webhook-Secret` muss `WEBHOOK_SECRET` entsprechen, sonst 401. Antwortet sofort mit 202, ruft dann jede von M4 mitgeschickte Quelle sofort ab (`POST m1:8000/fetch/{id}`, unabhaengig vom Intervall), danach M1 translate, M2 run, M3 run |

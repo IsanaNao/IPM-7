@@ -19,6 +19,7 @@ const NAV = [
     title: 'Daten',
     items: [
       { to: '/assets', label: 'Inventar' },
+      { to: '/images', label: 'Container-Images', role: 'admin' },
       { to: '/sources', label: 'Quellen' },
     ],
   },

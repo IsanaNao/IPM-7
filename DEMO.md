@@ -34,8 +34,23 @@ Erste Anmeldung ohne `ADMIN_PASSWORD`: Startpasswort mit `docker compose logs m4
 ## 3. Beispielunternehmen einspielen (einmal)
 
 http://localhost:8080 → Anmelden (`admin`) → **Inventar** → CSV hochladen: `m3_risk/demo/beispielinventar.csv`
-(20 Systeme der fiktiven Muster GmbH). Nach dem naechsten M3-Lauf (spaetestens 5 Minuten) erscheinen die Funde.
-Wer nicht warten will: oben **Jetzt ausfuehren**.
+(2 Container-Hosts der fiktiven Muster GmbH: Kundenportal und interne Werkzeuge). Die Hosts selbst haben keine
+bekannten Luecken, **Betroffene Systeme** ist danach also leer. Die Funde kommen erst live aus den Images (3a).
+
+## 3a. Live: Container-Image hinzufuegen
+
+**Container-Images** → Image hinzufuegen:
+- System: `Kundenportal (Container-Host)`
+- Registry: leer lassen, Image: `ghcr.io/christophetd/log4shell-vulnerable-app:latest` (oeffentlich, kein Login)
+
+Argos liest das Image direkt aus der Registry und erzeugt die SBOM mit Syft (wenige Sekunden, Status "gescannt",
+rund 100 Pakete, davon etwa 50 abgleichbar). Danach oben **Jetzt ausfuehren**: M1 fragt OSV nach jedem Paket,
+M3 gleicht ab. Nach einigen Minuten zeigt **Betroffene Systeme** Funde auf dem Kundenportal, u. a.
+**Log4Shell** (CVE-2021-44228, log4j-core 2.14.1) und **Spring4Shell** (CVE-2022-22965, spring-beans 5.3.13),
+jeweils mit Pfad Image -> Paket.
+
+Optional ein zweites Image auf `Interne Werkzeuge (Container-Host)`, z. B. `python:3.8-slim`
+(wenige, kleinere Funde in pip/setuptools).
 
 ## 4. Kurz pruefen
 
@@ -50,11 +65,12 @@ In der Oberflaeche: Uebersicht zeigt kritische Funde, Meldungen haben Zusammenfa
 
 1. **Quellen**: 12 Quellen (Behoerden, Fachpresse, Mastodon), letzter Abruf je Quelle
 2. **Meldungen**: Uebersetzung, Zusammenfassung, Trust-Score mit Begruendung
-3. **Betroffene Systeme**: kritischer Fund (z. B. Firewall oder VPN-Gateway) mit Massnahme, Frist,
-   Empfehlung je Zielgruppe und Belegen. Auch Funde ohne Meldung (bekannte Schwachstelle im Inventar)
-4. **Inventar**: Muster GmbH, Funde je System
-5. **Lagebericht**: Memo fuer Management und Geschaeftsfuehrung, drucken oder an die Empfaenger senden
-6. **Benachrichtigungen**: Empfaenger anlegen (z. B. Discord-Webhook), "Jetzt senden", Versandprotokoll
+3. **Inventar**: Muster GmbH mit 2 Container-Hosts, noch keine Funde
+4. **Container-Images**: Image live hinzufuegen (Abschnitt 3a), "Jetzt ausfuehren"
+5. **Betroffene Systeme**: Log4Shell im Kundenportal mit Pfad Image -> Paket, Massnahme, Frist,
+   Empfehlung je Zielgruppe und Belegen
+6. **Lagebericht**: Memo fuer Management und Geschaeftsfuehrung, drucken oder an die Empfaenger senden
+7. **Benachrichtigungen**: Empfaenger anlegen (z. B. Discord-Webhook), "Jetzt senden", Versandprotokoll
 
 ## Hinweise
 

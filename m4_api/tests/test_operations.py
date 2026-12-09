@@ -292,3 +292,33 @@ def test_send_test_message(client, admin, fake, db):
 
 def test_send_test_admin_only(client, analyst):
     assert client.post("/api/recipients/1/test", headers=analyst).status_code == 403
+
+
+# ---------------------------------------------------------------- Container-Images
+
+def test_image_create_forwards_password_but_never_audits_it(client, admin, fake, db):
+    fake.responses[("POST", "/images")] = httpx.Response(201, json={
+        "id": 7, "image_ref": "ghcr.io/team/app:1.4", "has_password": True})
+    body = {"asset_key": f"m4-ops-{N}", "image": "team/app:1.4", "registry": "ghcr.io",
+            "registry_username": "bot", "registry_password": "pw-geheim-123"}
+    r = client.post("/api/images", headers=admin, json=body)
+    assert r.status_code == 201, r.text
+    sent = json.loads(fake.last.content)
+    assert sent["registry_password"] == "pw-geheim-123" and sent["created_by"] == f"m4ops-admin-{N}"
+    entry = last_audit(db, "create")
+    assert entry["entity"] == "image_source" and entry["details"]["with_credentials"] is True
+    assert "pw-geheim-123" not in json.dumps(entry["details"])
+
+
+def test_image_update_audits_password_change_only_as_flag(client, admin, fake, db):
+    fake.responses[("PATCH", "/images/7")] = httpx.Response(200, json={"id": 7, "image_ref": "ghcr.io/team/app:1.4"})
+    r = client.patch("/api/images/7", headers=admin, json={"registry_password": "neu-geheim-456"})
+    assert r.status_code == 200, r.text
+    assert json.loads(fake.last.content) == {"registry_password": "neu-geheim-456"}
+    entry = last_audit(db, "update")
+    assert entry["details"]["password_changed"] is True and "neu-geheim-456" not in json.dumps(entry["details"])
+
+
+def test_images_admin_only(client, analyst):
+    assert client.get("/api/images", headers=analyst).status_code == 403
+    assert client.post("/api/images/7/scan", headers=analyst).status_code == 403
