@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import AnalysisProgress from '../components/AnalysisProgress.jsx'
 import {
-  CategoryBadge, Empty, ErrorBox, Loading, Pagination, RiskBadge, StatusBadge, TrustBadge, useApi, useUrlFilters,
+  CategoryBadge, Empty, ErrorBox, ListHead, Loading, Pagination, REFRESH_MS, RiskBadge, RiskSelect, StatusBadge, TrustBadge,
+  useApi, useUrlFilters,
 } from '../components/ui.jsx'
-import { CATEGORY, RISK, RISK_LEVELS, STATUS, TRUST, formatDate } from '../labels.js'
+import { CATEGORY, STATUS, TRUST, formatDate } from '../labels.js'
 
-const LIMIT = 25
+const DEFAULT_LIMIT = 50
 
 function Select({ value, onChange, options, placeholder }) {
   return (
@@ -30,23 +31,28 @@ export function SearchBox({ value, onSearch, placeholder }) {
 
 export default function Reports() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const [filters, setFilters] = useUrlFilters(searchParams, setSearchParams, { sort: 'newest' })
-  const { data, error, loading } = useApi('/api/reports', { ...filters, limit: LIMIT })
-  const { data: progress } = useApi('/api/reports/progress')
-  const minRiskOptions = Object.fromEntries(RISK_LEVELS.map((l) => [l, `ab ${RISK[l]}`]))
+  const [filters, setFilters] = useUrlFilters(searchParams, setSearchParams, { sort: 'newest', limit: String(DEFAULT_LIMIT) })
+  const limit = Number(filters.limit) || DEFAULT_LIMIT
+  // Alle Meldungen, egal ob sie uns betreffen; neue kommen laufend dazu, deshalb regelmaessig aktualisieren
+  const { data, error, loading } = useApi('/api/reports', { ...filters, limit }, { refreshMs: REFRESH_MS })
+  const { data: progress } = useApi('/api/reports/progress', null, { refreshMs: REFRESH_MS })
+  const pagination = data && <Pagination total={data.total} limit={limit} offset={data.offset} onChange={(offset) => setFilters({ offset })} />
   const showFetched = filters.sort === 'fetched' || filters.created_from || filters.created_to
 
   return (
     <>
       <header className="page-header">
         <h1>Meldungen</h1>
-        <p className="muted">Alle gesammelten Meldungen mit KI-Analyse, Glaubwürdigkeit und Bezug zum eigenen Inventar.</p>
+        <p className="muted">
+          Alle gesammelten Meldungen, ob sie uns betreffen oder nicht, mit KI-Analyse, Glaubwürdigkeit und Bezug zum
+          eigenen Inventar. Die Liste aktualisiert sich alle 30 Sekunden.
+        </p>
         <AnalysisProgress progress={progress} compact />
       </header>
 
       <div className="toolbar">
         <SearchBox value={filters.q} onSearch={(q) => setFilters({ q })} placeholder="Titel, Inhalt oder CVE-Nummer" />
-        <Select value={filters.min_risk} onChange={(v) => setFilters({ min_risk: v })} options={minRiskOptions} placeholder="Alle Risiken" />
+        <RiskSelect filters={filters} setFilters={setFilters} withNone />
         <Select value={filters.affected} onChange={(v) => setFilters({ affected: v })}
                 options={{ true: 'Betrifft uns', false: 'Betrifft uns nicht' }} placeholder="Alle Meldungen" />
         <Select value={filters.analyzed} onChange={(v) => setFilters({ analyzed: v })}
@@ -67,12 +73,19 @@ export default function Reports() {
           <option value="newest">Neueste zuerst</option>
           <option value="fetched">Zuletzt erfasst zuerst</option>
           <option value="risk">Höchstes Risiko zuerst</option>
+          <option value="risk_asc">Niedrigstes Risiko zuerst</option>
           <option value="trust">Glaubwürdigste zuerst</option>
         </select>
       </div>
 
       <ErrorBox error={error} />
       {loading && !data && <Loading />}
+      {data && (
+        <ListHead total={data.total} limit={limit} offset={data.offset} noun={data.total === 1 ? 'Meldung' : 'Meldungen'}
+                  onLimit={(n) => setFilters({ limit: n })}>
+          {pagination}
+        </ListHead>
+      )}
       {data && (data.items.length === 0 ? (
         <Empty>Keine Meldungen für diese Auswahl.</Empty>
       ) : (
@@ -99,8 +112,7 @@ export default function Reports() {
           ))}
         </div>
       ))}
-      {data && <Pagination total={data.total} limit={LIMIT} offset={data.offset}
-                           onChange={(offset) => setFilters({ offset })} />}
+      {pagination}
     </>
   )
 }

@@ -186,15 +186,26 @@ def digest_message(entries: list[dict], timing: str) -> senders.Message:
 
 # ---------------------------------------------------------------- 1. Vormerken
 
+# Zustaendigkeit des Empfaengers (r) fuer das System des Treffers (f, a = m3.assets_overview).
+# Alle scope_*-Spalten leer = alle Systeme. Gleiche Regel wie routers.notifications.recipients_for.
+# coalesce: Ein System ohne Team (owner_team NULL) liefert sonst NULL statt false,
+# und "NOT NULL" wuerde einen nicht mehr zustaendigen Empfaenger nie aussortieren.
+SCOPE_MATCH = """coalesce(num_nonnulls(r.scope_asset_keys, r.scope_asset_types, r.scope_owner_teams) = 0
+       OR f.asset_key = ANY (r.scope_asset_keys)
+       OR a.asset_type = ANY (r.scope_asset_types)
+       OR a.owner_team = ANY (r.scope_owner_teams), false)"""
+
 ENQUEUE_ALERTS = f"""
 INSERT INTO m4.notification_log (kind, match_id, risk_assessment_id, raw_item_id, risk_level,
                                  recipient_id, channel, status, scheduled_for)
 SELECT 'alert', f.match_id, f.risk_assessment_id, f.raw_item_id, f.risk_level, r.id, r.channel, 'queued', %(slot)s
   FROM m3.findings_current f {STATUS_JOIN}
+  JOIN m3.assets_overview a ON a.asset_id = f.asset_id
   JOIN m4.recipients r ON r.id = %(recipient_id)s
  WHERE f.immediate_notify
    AND {TODO_EXPR}
    AND m4.risk_rank(f.risk_level) >= m4.risk_rank(r.min_risk_level)
+   AND {SCOPE_MATCH}
    AND NOT EXISTS (SELECT 1 FROM m4.notification_log l
                     WHERE l.match_id = f.match_id AND l.recipient_id = r.id AND l.channel = r.channel
                       AND l.kind = 'alert' AND l.status <> 'skipped'
@@ -233,6 +244,14 @@ def enqueue(conn: psycopg.Connection, now: datetime) -> int:
 # ---------------------------------------------------------------- 2. Aufraeumen
 
 CLEANUP = (
+    ("Empfaenger geloescht",
+     """UPDATE m4.notification_log l SET status = 'skipped', error_message = %(reason)s, next_attempt_at = NULL
+         WHERE l.recipient_id IS NULL AND l.status IN ('queued', 'failed')"""),
+    ("Empfaenger nicht mehr zustaendig",
+     f"""UPDATE m4.notification_log l SET status = 'skipped', error_message = %(reason)s, next_attempt_at = NULL
+          FROM m4.recipients r, m3.findings_history f JOIN m3.assets_overview a ON a.asset_id = f.asset_id
+         WHERE r.id = l.recipient_id AND f.match_id = l.match_id AND l.kind = 'alert'
+           AND l.status IN ('queued', 'failed') AND NOT {SCOPE_MATCH}"""),
     ("Empfaenger deaktiviert",
      """UPDATE m4.notification_log l SET status = 'skipped', error_message = %(reason)s, next_attempt_at = NULL
           FROM m4.recipients r

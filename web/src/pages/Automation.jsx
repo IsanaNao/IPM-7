@@ -7,8 +7,8 @@ import { CATEGORY, DATE_SOURCE, STATUS, TRUST, formatDate, label } from '../labe
 const TARGETS = { irrelevant: 'Nicht relevant', done: 'Erledigt', in_progress: 'In Bearbeitung' }
 const AGE_UNITS = { days: 'Tagen', weeks: 'Wochen', months: 'Monaten', years: 'Jahren' }
 const AGE_BASIS = {
-  first_known: 'dem ersten bekannten Datum',
-  report: 'dieser Meldung',
+  report: 'Veröffentlichung der Meldung',
+  first_known: 'frühestem bekanntem Datum (auch CVE, KEV)',
 }
 const SCHEDULES = {
   always: 'bei jedem Lauf (alle 15 Minuten)',
@@ -40,14 +40,14 @@ const TEMPLATES = [
 ]
 
 const EMPTY = { name: '', is_active: true, applies_to: 'reports', from_status: 'new', target_status: 'irrelevant', schedule: 'daily',
-                min_age_amount: null, min_age_unit: 'days', age_basis: 'first_known',
+                min_age_amount: null, min_age_unit: 'days', age_basis: 'report',
                 max_trust: null, trust_labels: null, categories: null, affected: null }
 
 function describe(rule) {
   const parts = []
   if (rule.min_age_amount) {
     const since = `seit mehr als ${rule.min_age_amount} ${AGE_UNITS[rule.min_age_unit]}`
-    parts.push(rule.age_basis === 'report' ? `${since} gemeldet` : `${since} bekannt`)
+    parts.push(rule.age_basis === 'report' ? `${since} veröffentlicht` : `${since} bekannt`)
   }
   if (rule.max_trust) parts.push(`Glaubwürdigkeit unter ${Math.round(rule.max_trust * 100)} %`)
   if (rule.trust_labels?.length) parts.push(`bewertet als ${rule.trust_labels.map((l) => label(TRUST, l)).join(' oder ')}`)
@@ -129,14 +129,14 @@ function RuleForm({ initial, onCancel, onSaved }) {
                   onChange={(e) => set({ min_age_unit: e.target.value })}>
             {Object.entries(AGE_UNITS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
           </select>
-          bekannt ist, gemessen ab
+          {rule.age_basis === 'report' ? 'veröffentlicht ist, gemessen ab' : 'bekannt ist, gemessen ab'}
           <select value={rule.age_basis} disabled={rule.min_age_amount === null} aria-label="Bezugsdatum"
                   onChange={(e) => set({ age_basis: e.target.value })}>
             {Object.entries(AGE_BASIS).map(([k, t]) => <option key={k} value={k}>{t}</option>)}
           </select>
           <span className="muted small hint-inline">
             {rule.age_basis === 'report'
-              ? 'Nur das Veröffentlichungsdatum dieser Meldung zählt.'
+              ? 'Es zählt das Datum, an dem die Quelle die Meldung veröffentlicht hat.'
               : 'Frühestes belegtes Datum: diese Meldung, Veröffentlichung der CVE, Aufnahme in CISA KEV, frühere Meldungen zum selben Sachverhalt oder Beginn des Ereignisses.'}
             {' '}Der Abrufzeitpunkt zählt nie; ohne bekanntes Datum trifft die Bedingung nicht zu.
           </span>
@@ -154,6 +154,12 @@ function RuleForm({ initial, onCancel, onSaved }) {
             <label key={k} className="check chip-check"><input type="checkbox" checked={rule.trust_labels?.includes(k) || false}
               onChange={() => set({ trust_labels: toggleIn(rule.trust_labels, k) })} /> {t}</label>
           ))}
+          {(rule.trust_labels?.length > 0 || rule.max_trust !== null) && (
+            <span className="muted small hint-inline">
+              Meldungen, die die Analyse noch nicht bewertet hat, treffen dann nicht zu.
+              {rule.applies_to !== 'reports' && ' Inventarfunde stammen aus amtlichen Quellen (NVD, CISA KEV) und zählen als „Bestätigt“; eine Glaubwürdigkeit in Prozent haben sie nicht.'}
+            </span>
+          )}
         </div>
         <div className="rule-line">
           <span>zur Kategorie gehört</span>
@@ -215,8 +221,14 @@ function RuleForm({ initial, onCancel, onSaved }) {
                   <li key={m.id}>
                     <Link to={`/reports/${m.id}`} target="_blank">{m.title}</Link>{' '}
                     <span className="muted">
-                      · {m.first_known_at ? `bekannt seit ${formatDate(m.first_known_at, false)}` : 'ohne Datum'}
-                      {m.first_known_source && m.first_known_source !== 'report' && ` (${label(DATE_SOURCE, m.first_known_source)})`}
+                      {rule.age_basis === 'report' ? (
+                        <>· {m.published_at ? `veröffentlicht ${formatDate(m.published_at, false)}` : 'ohne Datum'}</>
+                      ) : (
+                        <>
+                          · {m.first_known_at ? `bekannt seit ${formatDate(m.first_known_at, false)}` : 'ohne Datum'}
+                          {m.first_known_source && m.first_known_source !== 'report' && ` (${label(DATE_SOURCE, m.first_known_source)})`}
+                        </>
+                      )}
                     </span>{' '}
                     {m.trust_label && <TrustBadge label={m.trust_label} score={m.trust_score} />}
                   </li>
@@ -243,6 +255,12 @@ function RuleForm({ initial, onCancel, onSaved }) {
                       <li className="muted">… und {preview.inventory_count - preview.inventory_sample.length} weitere</li>
                     )}
                   </ul>
+                )}
+                {preview.inventory_count > 0 && rule.target_status !== 'in_progress' && (
+                  <p className="alert alert-warn small">
+                    Achtung: Diese Inventarfunde sind Schwachstellen in eigenen Systemen. Wer sie auf „{TARGETS[rule.target_status]}“ setzt,
+                    sieht sie nicht mehr als offen, auch wenn sie noch nicht behoben sind.
+                  </p>
                 )}
               </>
             )}

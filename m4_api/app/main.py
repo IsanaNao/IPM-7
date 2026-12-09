@@ -145,6 +145,24 @@ SCHEMA_UPGRADES = (
     END $$
     """,
     "ALTER TABLE m4.notification_log DROP COLUMN IF EXISTS rule_id",
+    # Loeschen: Benutzer mit Spuren werden anonymisiert, Versandnachweise geloeschter Empfaenger bleiben
+    "ALTER TABLE m4.users ADD COLUMN IF NOT EXISTS deleted_at timestamptz",
+    "ALTER TABLE m4.notification_log ALTER COLUMN recipient_id DROP NOT NULL",
+    """
+    DO $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_log_recipient_id_fkey' AND confdeltype <> 'n') THEN
+            ALTER TABLE m4.notification_log DROP CONSTRAINT notification_log_recipient_id_fkey;
+            ALTER TABLE m4.notification_log ADD CONSTRAINT notification_log_recipient_id_fkey
+                FOREIGN KEY (recipient_id) REFERENCES m4.recipients (id) ON DELETE SET NULL;
+        END IF;
+    END $$
+    """,
+    # Zustaendigkeit je Empfaenger (leer = alle Systeme)
+    """ALTER TABLE m4.recipients
+           ADD COLUMN IF NOT EXISTS scope_asset_keys text[] CHECK (cardinality(scope_asset_keys) > 0),
+           ADD COLUMN IF NOT EXISTS scope_asset_types text[] CHECK (cardinality(scope_asset_types) > 0),
+           ADD COLUMN IF NOT EXISTS scope_owner_teams text[] CHECK (cardinality(scope_owner_teams) > 0)""",
     "DROP TABLE IF EXISTS m4.notification_rules",
     # Automatische Regeln fuer den Bearbeitungsstatus (gleiche Definition wie in db/init/m4_initial.sql)
     """
@@ -156,11 +174,11 @@ SCHEMA_UPGRADES = (
             CHECK (from_status IN ('new', 'open')),           -- open = new oder in_progress
         target_status  text        NOT NULL
             CHECK (target_status IN ('in_progress', 'done', 'irrelevant')),
-        -- Alter kalendergenau, Bezug: first_known = fruehestes belegtes Datum (m4.report_dates), report = nur diese Meldung
+        -- Alter kalendergenau, Bezug: report = Veroeffentlichung der Meldung (Standard), first_known = fruehestes belegtes Datum (m4.report_dates)
         min_age_amount integer     CHECK (min_age_amount > 0),
         min_age_unit   text        NOT NULL DEFAULT 'days'
             CHECK (min_age_unit IN ('days', 'weeks', 'months', 'years')),
-        age_basis      text        NOT NULL DEFAULT 'first_known'
+        age_basis      text        NOT NULL DEFAULT 'report'
             CHECK (age_basis IN ('first_known', 'report')),
         max_trust      numeric(3,2) CHECK (max_trust > 0 AND max_trust <= 1),   -- trust_score < max_trust
         trust_labels   text[]      CHECK (trust_labels <@ ARRAY['CONFIRMED', 'UNCONFIRMED', 'CONTRADICTORY']),
@@ -202,6 +220,8 @@ SCHEMA_UPGRADES = (
     # Bezugsdatum fuer das Alter (neu: fruehestes belegtes Datum) und die Sicht dafuer
     """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS age_basis text NOT NULL DEFAULT 'first_known'
            CHECK (age_basis IN ('first_known', 'report'))""",
+    # Standard-Bezugsdatum: Veroeffentlichung der Meldung (bestehende Regeln behalten ihre Einstellung)
+    "ALTER TABLE m4.status_rules ALTER COLUMN age_basis SET DEFAULT 'report'",
     # Regeln auch fuer Inventarfunde ohne Meldung (bestehende Regeln bleiben bei Meldungen)
     """ALTER TABLE m4.status_rules ADD COLUMN IF NOT EXISTS applies_to text NOT NULL DEFAULT 'reports'
            CHECK (applies_to IN ('reports', 'inventory', 'all'))""",

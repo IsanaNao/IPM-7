@@ -128,9 +128,10 @@ def test_preview_matches_only_intended(client, admin, data):
     r = client.post("/api/status-rules/preview", headers=admin, json=OLD_WEAK).json()
     found = {s["id"] for s in r["sample"]} & set(data.values())
     # alt + schwach + Status neu: old_weak und old_contra; nicht neu, nicht stark, nicht von Hand bearbeitet,
-    # nicht unbewertet und nicht ohne Veroeffentlichungsdatum (auch wenn vor 400 Tagen abgerufen)
-    assert found == {data["old_weak"], data["old_contra"], data["old_cve"]}
-    assert r["count"] >= 3
+    # nicht unbewertet und nicht ohne Veroeffentlichungsdatum (auch wenn vor 400 Tagen abgerufen).
+    # old_cve ist erst 2 Tage alt (Standard: Veroeffentlichung der Meldung), obwohl die CVE schon 2 Jahre bekannt ist.
+    assert found == {data["old_weak"], data["old_contra"]}
+    assert r["count"] >= 2
 
 
 @pytest.mark.parametrize("amount, unit, expected", [
@@ -210,14 +211,15 @@ def test_schedule_only_due_rules_run_from_n8n(client, admin, data, db):
 
 
 def test_first_known_date_from_cve(client, admin, data, db):
-    """Eine heutige Meldung ueber eine Luecke, die seit 2 Jahren oeffentlich ist, gilt als alt (Standard first_known)."""
+    """Eine heutige Meldung ueber eine Luecke, die seit 2 Jahren oeffentlich ist, gilt mit first_known als alt."""
     db.execute("DELETE FROM m4.item_status WHERE raw_item_id = %s", (data["old_cve"],))   # fruehere Tests
     dates = db.execute("SELECT * FROM m4.report_dates WHERE raw_item_id = %s", (data["old_cve"],)).fetchone()
     assert dates["first_known_source"] == "cve" and dates["first_known_at"] < dates["published_at"]
-    one_year = {**OLD_WEAK, "min_age_amount": 1, "min_age_unit": "years"}
+    one_year = {**OLD_WEAK, "min_age_amount": 1, "min_age_unit": "years", "age_basis": "first_known"}
     ids = lambda rule: {x["id"] for x in client.post("/api/status-rules/preview", headers=admin, json=rule).json()["sample"]}  # noqa: E731
     assert data["old_cve"] in ids(one_year)
     assert data["old_cve"] not in ids({**one_year, "age_basis": "report"})       # nur Datum der Meldung: neu
+    assert data["old_cve"] not in ids({k: v for k, v in one_year.items() if k != "age_basis"})   # Standard: Meldung
     sample = client.post("/api/status-rules/preview", headers=admin, json=one_year).json()["sample"]
     assert [x["first_known_source"] for x in sample if x["id"] == data["old_cve"]] == ["cve"]
 
@@ -292,6 +294,8 @@ def test_reports_rule_leaves_inventory_findings_alone(client, admin, inventory, 
     ({}, "irrelevant"),
     ({"max_trust": 0.5}, "new"),                 # kein Trust-Score: Bedingung trifft nie zu
     ({"affected": False}, "new"),                # Inventarfunde betreffen immer eigene Systeme
+    ({"trust_labels": ["CONFIRMED", "UNCONFIRMED", "CONTRADICTORY"]}, "irrelevant"),   # gelten als bestaetigt
+    ({"trust_labels": ["UNCONFIRMED"]}, "new"),
     ({"categories": ["ATTACK"]}, "new"),
     ({"categories": ["VULNERABILITY"]}, "irrelevant"),
 ])
