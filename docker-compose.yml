@@ -49,7 +49,7 @@ services:
     volumes:
       - ollama:/root/.ollama
     ports:
-      - "127.0.0.1:11434:11434"
+      - "127.0.0.1:11435:11434"
     healthcheck:
       test: ["CMD", "ollama", "list"]
       interval: 10s

@@ -1,3 +1,3 @@
 asset_key,name,asset_type,criticality,internet_exposed,environment,owner_team,vendor,product,version,component_type,vendor_country
-portal-01,Kundenportal (Container-Host),container_host,4,true,production,Web,mobyproject,Moby,29.1.0,application,US
-tools-01,Interne Werkzeuge (Container-Host),container_host,2,false,production,IT-Betrieb,mobyproject,Moby,29.1.0,application,US
+portal-01,Kundenportal (Container-Host),container_host,4,true,production,Web,mobyproject,Moby,28.5.1,application,US
+tools-01,Interne Werkzeuge (Container-Host),container_host,2,false,production,IT-Betrieb,mobyproject,Moby,28.5.1,application,US
